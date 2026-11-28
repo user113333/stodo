@@ -2,10 +2,10 @@
 
 ## Scope
 
-- Build a keyboard-driven terminal todo list in Go. Keep application logic in `main.go`. Use `console_windows.go` for Windows console mode setup and restoration.
+- Build a keyboard-driven terminal todo list in Go. Keep application logic in `main.go`.
 - Support Linux and Windows.
 - Prefer the Go standard library. If avoiding a third-party dependency would require substantial boilerplate, explain the tradeoff and ask the user before adding it.
-- `golang.org/x/term` is approved for terminal input mode and terminal sizing.
+- Use `github.com/gdamore/tcell/v3` for terminal setup, restoration, keyboard events, resizing, and drawing.
 - Keep `README.md` short and user-facing. Document how to build and install `stodo` from source and how to use it.
 - Keep `stodo --help` in sync with the controls. Print usage, an example, and save behavior without requiring an interactive terminal.
 

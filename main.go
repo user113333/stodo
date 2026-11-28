@@ -13,11 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"golang.org/x/term"
+	"github.com/gdamore/tcell/v3"
 )
 
 const helpText = `STODO — a keyboard-driven terminal todo list
@@ -58,8 +57,6 @@ const (
 	keyDelete
 	keyPageUp
 	keyPageDown
-	keyPasteStart
-	keyPasteEnd
 )
 
 const (
@@ -94,14 +91,6 @@ type app struct {
 	cursor    int
 	invalid   bool
 	pasting   bool
-}
-
-// On Windows this is replaced during initialization by the console setup.
-var prepareOutput = func(fd int) (func() error, error) {
-	if runtime.GOOS == "windows" {
-		return nil, errors.New("Windows virtual terminal output setup is unavailable")
-	}
-	return func() error { return nil }, nil
 }
 
 func main() {
@@ -214,9 +203,14 @@ func run(args []string) (err error) {
 	default:
 		return errors.New("usage: stodo [filename.todo]; see stodo --help")
 	}
-	input, output := int(os.Stdin.Fd()), int(os.Stdout.Fd())
-	if !term.IsTerminal(input) || !term.IsTerminal(output) {
-		return errors.New("run STODO in an interactive terminal")
+	// Keep the interactive UI on a console, even when tcell could open
+	// a controlling terminal independently of redirected standard streams.
+	null, _ := os.Stat(os.DevNull)
+	for _, stream := range []*os.File{os.Stdin, os.Stdout} {
+		info, err := stream.Stat()
+		if err != nil || info.Mode()&os.ModeCharDevice == 0 || (null != nil && os.SameFile(info, null)) {
+			return errors.New("run STODO in an interactive terminal")
+		}
 	}
 	if os.Getenv("TERM") == "dumb" {
 		return errors.New("STODO requires a terminal with ANSI escape support")
@@ -226,180 +220,103 @@ func run(args []string) (err error) {
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
 
-	restoreOutput, err := prepareOutput(output)
+	screen, err := newScreen()
 	if err != nil {
-		return fmt.Errorf("prepare terminal output: %w", err)
+		return fmt.Errorf("open terminal: %w", err)
 	}
-	defer func() { err = errors.Join(err, restoreOutput()) }()
-
-	state, err := term.MakeRaw(input)
-	if err != nil {
-		return fmt.Errorf("enable raw input: %w", err)
+	if err := screen.Init(); err != nil {
+		return fmt.Errorf("initialize terminal: %w", err)
 	}
-	defer func() { err = errors.Join(err, term.Restore(input, state)) }()
+	defer screen.Fini()
+	screen.EnablePaste()
+	ui.render(screen)
+	screen.Show()
 
-	defer func() {
-		_, restoreErr := io.WriteString(os.Stdout, "\x1b[?2004l\x1b[?1049l\x1b[?25h")
-		err = errors.Join(err, restoreErr)
-	}()
-	if _, err := io.WriteString(os.Stdout, "\x1b[?1049h\x1b[?2004h\x1b[?25l"); err != nil {
-		return err
-	}
-
-	keys := make(chan rune)
-	inputError := make(chan error, 1)
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		reader := bufio.NewReader(os.Stdin)
-		for {
-			value, _, err := reader.ReadRune()
-			if err != nil {
-				inputError <- err
-				return
-			}
-			select {
-			case keys <- value:
-			case <-stop:
-				return
-			}
-		}
-	}()
-
-	resize := time.NewTicker(100 * time.Millisecond)
-	defer resize.Stop()
-	escape := time.NewTimer(0)
-	defer escape.Stop()
-	<-escape.C
-	var escapeDeadline <-chan time.Time
-	var decoder keyDecoder
-	width, height, err := term.GetSize(output)
-	if err != nil {
-		return fmt.Errorf("read terminal size: %w", err)
-	}
-
+	events := screen.EventQ()
 	for {
-		if _, err := io.WriteString(os.Stdout, ui.render(width, height)); err != nil {
-			return err
-		}
-	redraw:
-		for {
-			select {
-			case <-signals:
+		select {
+		case <-signals:
+			return nil
+		case event, ok := <-events:
+			if !ok {
 				return nil
-			case err := <-inputError:
-				return fmt.Errorf("read terminal input: %w", err)
-			case <-resize.C:
-				w, h, err := term.GetSize(output)
-				if err == nil && (w != width || h != height) {
-					width, height = w, h
-					break redraw
-				}
-			case <-escapeDeadline:
-				escapeDeadline = nil
-				if decoder.state == escapePrefix && !ui.pasting {
-					ui.handle(keyEscape)
-				}
-				decoder = keyDecoder{}
-				break redraw
-			case value := <-keys:
-				if escapeDeadline != nil && !escape.Stop() {
-					<-escape.C
-				}
-				escapeDeadline = nil
-				pressed, ready := decoder.feed(value)
-				if decoder.state != plainInput {
-					escape.Reset(75 * time.Millisecond)
-					escapeDeadline = escape.C
-				}
-				if ready {
-					if ui.handle(pressed) {
-						return nil
-					}
-					break redraw
+			}
+			if event, ok := event.(*tcell.EventError); ok {
+				return fmt.Errorf("terminal: %w", event)
+			}
+			if ui.handleEvent(event) {
+				return nil
+			}
+			ui.render(screen)
+			screen.Show()
+		}
+	}
+}
+
+func newScreen() (tcell.Screen, error) {
+	if runtime.GOOS == "windows" {
+		// Let tcell open the native console handles and receive resize events.
+		return tcell.NewScreen()
+	}
+	tty, err := tcell.NewStdIoTty()
+	if err != nil {
+		return nil, errors.New("run STODO in an interactive terminal")
+	}
+	return tcell.NewTerminfoScreenFromTty(tty)
+}
+
+func (a *app) handleEvent(event tcell.Event) bool {
+	switch event := event.(type) {
+	case *tcell.EventPaste:
+		a.pasting = event.Start()
+	case *tcell.EventKey:
+		if !a.pasting && event.Modifiers()&(tcell.ModAlt|tcell.ModMeta|tcell.ModHyper) != 0 {
+			return false
+		}
+		switch event.Key() {
+		case tcell.KeyRune:
+			if !a.pasting && event.Modifiers()&tcell.ModCtrl != 0 {
+				return false
+			}
+			for _, r := range event.Str() {
+				if a.handle(key(r)) {
+					return true
 				}
 			}
+		case tcell.KeyCtrlC:
+			return true
+		case tcell.KeyEnter:
+			return a.handle('\r')
+		case tcell.KeyCtrlJ:
+			return a.handle('\n')
+		case tcell.KeyTab:
+			return a.handle('\t')
+		case tcell.KeyEsc:
+			return a.handle(keyEscape)
+		case tcell.KeyBackspace, tcell.KeyBackspace2:
+			return a.handle('\b')
+		case tcell.KeyDelete:
+			return a.handle(keyDelete)
+		case tcell.KeyHome:
+			return a.handle(keyHome)
+		case tcell.KeyEnd:
+			return a.handle(keyEnd)
+		case tcell.KeyPgUp:
+			return a.handle(keyPageUp)
+		case tcell.KeyPgDn:
+			return a.handle(keyPageDown)
+		case tcell.KeyCtrlB:
+			return a.handle(ctrlB)
+		case tcell.KeyCtrlF:
+			return a.handle(ctrlF)
+		case tcell.KeyCtrlW:
+			return a.handle(ctrlW)
 		}
 	}
-}
-
-type inputState int
-
-const (
-	plainInput inputState = iota
-	escapePrefix
-	controlSequence
-	singleShift
-)
-
-type keyDecoder struct {
-	state    inputState
-	sequence string
-}
-
-func (d *keyDecoder) feed(value rune) (key, bool) {
-	if value == '\x1b' {
-		*d = keyDecoder{state: escapePrefix}
-		return 0, false
-	}
-	switch d.state {
-	case plainInput:
-		return key(value), true
-	case escapePrefix:
-		switch value {
-		case '[':
-			d.state = controlSequence
-		case 'O':
-			d.state = singleShift
-		default:
-			*d = keyDecoder{}
-		}
-	case controlSequence, singleShift:
-		if value >= '@' && value <= '~' {
-			pressed, ok := sequenceKey(d.sequence, value)
-			*d = keyDecoder{}
-			return pressed, ok
-		}
-		if len(d.sequence) < 24 && value >= ' ' && value <= '?' {
-			d.sequence += string(value)
-		} else {
-			d.sequence = "?"
-		}
-	}
-	return 0, false
-}
-
-func sequenceKey(parameters string, end rune) (key, bool) {
-	switch parameters + string(end) {
-	case "H", "1~", "7~":
-		return keyHome, true
-	case "F", "4~", "8~":
-		return keyEnd, true
-	case "5~":
-		return keyPageUp, true
-	case "6~":
-		return keyPageDown, true
-	case "3~":
-		return keyDelete, true
-	case "200~":
-		return keyPasteStart, true
-	case "201~":
-		return keyPasteEnd, true
-	}
-	return 0, false
+	return false
 }
 
 func (a *app) handle(pressed key) (quit bool) {
-	switch pressed {
-	case 3: // Ctrl+C in raw mode.
-		return true
-	case keyPasteStart:
-		a.pasting = true
-		return false
-	case keyPasteEnd:
-		a.pasting = false
-		return false
-	}
 	if a.pasting {
 		if a.mode == adding || a.mode == editing {
 			if pressed == '\r' || pressed == '\n' || pressed == '\t' {
@@ -558,18 +475,19 @@ func (a *app) edit(pressed key) {
 	}
 }
 
-func (a *app) render(width, height int) string {
-	var frame strings.Builder
-	frame.WriteString("\x1b[?25l\x1b[H\x1b[2J")
+func (a *app) render(screen tcell.Screen) {
+	width, height := screen.Size()
+	screen.Clear()
+	screen.HideCursor()
 	footerRows := 1
 	if a.filename != "" {
 		footerRows++
 	}
 	if width < 8 || height <= footerRows {
 		if width > 0 && height > 0 {
-			frame.WriteString(fitText("Too small", width))
+			screen.PutStr(0, 0, "Too small")
 		}
-		return frame.String()
+		return
 	}
 
 	visible := height - footerRows
@@ -599,18 +517,14 @@ func (a *app) render(width, height int) string {
 	}
 	a.page = 0
 	for index := a.top; index < min(a.top+visible, len(rows)); index++ {
-		fmt.Fprintf(&frame, "\x1b[%d;1H", index-a.top+1)
-		if index >= start && index < end {
-			frame.WriteString("\x1b[7m")
-		}
-		frame.WriteString(rows[index])
-		frame.WriteString("\x1b[0m")
+		style := tcell.StyleDefault.Reverse(index >= start && index < end)
+		screen.PutStrStyled(0, index-a.top, rows[index], style)
 	}
 
 	if a.filename != "" {
-		fmt.Fprintf(&frame, "\x1b[%d;1H%s", visible+1, fitText("File: "+strconv.QuoteToGraphic(a.filename), width))
+		screen.PutStr(0, visible, "File: "+strconv.QuoteToGraphic(a.filename))
 	}
-	fmt.Fprintf(&frame, "\x1b[%d;1H", height)
+	footer := height - 1
 	switch a.mode {
 	case adding, editing:
 		prompt := "Add: "
@@ -629,21 +543,20 @@ func (a *app) render(width, height int) string {
 			left--
 			offset += cellWidth(a.draft[left])
 		}
-		frame.WriteString(prompt)
-		frame.WriteString(fitText(string(a.draft[left:]), room))
-		fmt.Fprintf(&frame, "\x1b[%d;%dH\x1b[?25h", height, len(prompt)+offset+1)
+		screen.PutStr(0, footer, prompt)
+		screen.PutStr(len(prompt), footer, fitText(string(a.draft[left:]), room))
+		screen.ShowCursor(len(prompt)+offset, footer)
 	case confirming:
-		frame.WriteString(fitText("Delete? y/n", width))
+		screen.PutStr(0, footer, "Delete? y/n")
 	default:
 		if a.saveError != "" {
-			frame.WriteString(fitText(a.saveError, width))
+			screen.PutStr(0, footer, a.saveError)
 		} else if len(a.items) == 0 {
-			frame.WriteString(fitText("a Add  q Quit", width))
+			screen.PutStr(0, footer, "a Add  q Quit")
 		} else {
-			frame.WriteString(fitText("k/j Select  K/J Move  a Add  e/S Edit  d/D Delete  p/m Done/Open  q Quit", width))
+			screen.PutStr(0, footer, "k/j Select  K/J Move  a Add  e/S Edit  d/D Delete  p/m Done/Open  q Quit")
 		}
 	}
-	return frame.String()
 }
 
 func wrapText(text string, width int) []string {

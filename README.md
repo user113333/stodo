@@ -1,4 +1,4 @@
-# STODO 1.0
+# STODO 1.1
 
 STODO is a keyboard-driven todo list for Linux and Windows terminals.
 

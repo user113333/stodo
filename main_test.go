@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gdamore/tcell/v3"
 )
 
 func TestSelectionAndCompletion(t *testing.T) {
@@ -72,18 +74,58 @@ func TestEditControls(t *testing.T) {
 	}
 }
 
-func TestArrowSequencesAreIgnored(t *testing.T) {
-	for _, seq := range []string{"\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1bOA"} {
-		var decoder keyDecoder
-		for _, r := range seq {
-			if pressed, ok := decoder.feed(r); ok {
-				t.Fatalf("arrow %q produced key %v", seq, pressed)
-			}
-		}
-		if decoder.state != plainInput {
-			t.Fatalf("arrow %q left the decoder in a partial state", seq)
+func TestArrowEventsAreIgnored(t *testing.T) {
+	a := app{items: []todo{{text: "first"}, {text: "second"}, {text: "third"}}, current: 1}
+	for _, key := range []tcell.Key{tcell.KeyUp, tcell.KeyDown, tcell.KeyLeft, tcell.KeyRight} {
+		a.handleEvent(tcell.NewEventKey(key, "", tcell.ModNone))
+		if a.current != 1 {
+			t.Fatalf("arrow %v moved selection", key)
 		}
 	}
+	a.handle('e')
+	a.handle(ctrlB)
+	for _, key := range []tcell.Key{tcell.KeyLeft, tcell.KeyRight} {
+		a.handleEvent(tcell.NewEventKey(key, "", tcell.ModNone))
+		if a.cursor != 5 {
+			t.Fatalf("arrow %v moved the edit cursor", key)
+		}
+	}
+}
+
+func TestPasteEvents(t *testing.T) {
+	var a app
+	a.handle('a')
+	a.handleEvent(tcell.NewEventPaste(true))
+	a.handleEvent(tcell.NewEventKey(tcell.KeyRune, "čaj", tcell.ModNone))
+	a.handleEvent(tcell.NewEventKey(tcell.KeyCtrlJ, "", tcell.ModCtrl))
+	a.handleEvent(tcell.NewEventKey(tcell.KeyRune, "kava", tcell.ModNone))
+	a.handleEvent(tcell.NewEventPaste(false))
+	a.handleEvent(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone))
+	if !slices.Equal(a.items, []todo{{text: "čaj kava"}}) {
+		t.Fatalf("paste should produce one todo, got %+v", a.items)
+	}
+}
+
+func renderedText(a *app) string {
+	screen := &textScreen{}
+	a.render(screen)
+	return screen.text.String()
+}
+
+type textScreen struct {
+	tcell.Screen
+	text strings.Builder
+}
+
+func (s *textScreen) Size() (int, int) { return 200, 8 }
+func (s *textScreen) HideCursor()      {}
+func (s *textScreen) Clear()           { s.text.Reset() }
+func (s *textScreen) PutStr(_, _ int, text string) {
+	s.text.WriteString(text)
+	s.text.WriteByte('\n')
+}
+func (s *textScreen) PutStrStyled(x, y int, text string, _ tcell.Style) {
+	s.PutStr(x, y, text)
 }
 
 func TestTodoFiles(t *testing.T) {
@@ -96,7 +138,7 @@ func TestTodoFiles(t *testing.T) {
 		t.Fatalf("load should leave the missing file alone: %v", err)
 	}
 	a := app{filename: filename, items: []todo{{text: "čaj"}, {text: strings.Repeat("a", 70000), done: true}}}
-	if !strings.Contains(a.render(200, 8), "list.todo") {
+	if !strings.Contains(renderedText(&a), "list.todo") {
 		t.Fatal("file path missing from status bar")
 	}
 	if !a.handle('q') {
@@ -137,7 +179,7 @@ func TestRejectMalformedFiles(t *testing.T) {
 func TestSaveFailureKeepsListOpen(t *testing.T) {
 	parent := filepath.Join(t.TempDir(), "unavailable")
 	a := app{filename: filepath.Join(parent, "list.todo"), items: []todo{{text: "keep me"}}}
-	if a.handle('q') || !strings.Contains(a.render(200, 8), "Save failed:") || a.items[0].text != "keep me" {
+	if a.handle('q') || !strings.Contains(renderedText(&a), "Save failed:") || a.items[0].text != "keep me" {
 		t.Fatalf("save failure did not leave the list open: %+v", a)
 	}
 	if err := os.Mkdir(parent, 0700); err != nil {
