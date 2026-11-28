@@ -1,6 +1,6 @@
-# STODO 0.1
+# STODO 0.2
 
-STODO is a keyboard-driven todo list for Linux and Windows terminals. Run `stodo` to open an empty list. Todos are kept for the current session and discarded when you quit.
+STODO is a keyboard-driven todo list for Linux and Windows terminals.
 
 ## Build and install
 
@@ -24,17 +24,25 @@ go build -o stodo.exe .
 
 To run `stodo` from any directory, place `stodo.exe` in a directory on your `PATH`.
 
+## Use
+
+- Run `stodo` for a temporary list that is discarded on exit.
+- Run `stodo filename.todo` to open a list. Press `q` to save and quit. If the file is missing, STODO creates it when you save. The status bar shows the file path. If saving fails, the list stays open so you can retry.
+- Todo files use plain UTF-8 with one item per line, such as `[ ] Make pizza` or `[+] Buy flour`.
+
 ## Controls
 
 | Key | Action |
 | --- | --- |
-| Up / Down | Select a todo |
+| `k` / `j` | Select the previous / next todo |
+| Ctrl+K / Ctrl+J | Move the selected todo up / down |
 | Page Up / Page Down | Scroll through a selected todo that exceeds the screen height |
 | `a` | Add a todo |
-| `S` | Edit the selected todo |
+| `e` / `S` | Edit the selected text / start with a blank draft |
 | `d` | Delete after confirmation (`y` to confirm, `n` or `Esc` to cancel) |
 | `D` | Delete immediately |
-| `+` / `-` | Mark done / reopen |
-| `q` | Quit |
+| `p` or Enter / `m` | Mark done / reopen |
+| Space | Toggle completion |
+| `q` | Quit, saving if a file is open |
 
-While editing, use Left and Right to move the cursor and Backspace to delete. Press `Enter` to apply the edit or `Esc` to cancel. Open todos show `[ ]` and completed todos show `[+]`.
+While editing, use Ctrl+B and Ctrl+F to move left and right, Backspace to delete a character, and Ctrl+W to delete the previous word. Press Enter to apply the edit or Esc to cancel. Ctrl+C quits without saving.

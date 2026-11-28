@@ -7,12 +7,15 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 )
@@ -21,10 +24,6 @@ type key int
 
 const (
 	keyEscape key = -1 - iota
-	keyUp
-	keyDown
-	keyLeft
-	keyRight
 	keyHome
 	keyEnd
 	keyDelete
@@ -32,6 +31,14 @@ const (
 	keyPageDown
 	keyPasteStart
 	keyPasteEnd
+)
+
+const (
+	ctrlB key = 'B' & 0x1f
+	ctrlF key = 'F' & 0x1f
+	ctrlJ key = 'J' & 0x1f
+	ctrlK key = 'K' & 0x1f
+	ctrlW key = 'W' & 0x1f
 )
 
 type mode int
@@ -49,15 +56,17 @@ type todo struct {
 }
 
 type app struct {
-	items   []todo
-	current int
-	top     int
-	page    int
-	mode    mode
-	draft   []rune
-	cursor  int
-	invalid bool
-	pasting bool
+	filename  string
+	saveError string
+	items     []todo
+	current   int
+	top       int
+	page      int
+	mode      mode
+	draft     []rune
+	cursor    int
+	invalid   bool
+	pasting   bool
 }
 
 // On Windows this is replaced during initialization by the console setup.
@@ -69,13 +78,111 @@ var prepareOutput = func(fd int) (func() error, error) {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "stodo:", err)
 		os.Exit(1)
 	}
 }
 
-func run() (err error) {
+func (item todo) marker() string {
+	if item.done {
+		return "[+] "
+	}
+	return "[ ] "
+}
+
+func loadTodos(filename string) ([]todo, error) {
+	info, err := os.Lstat(filename)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("expected a regular todo file")
+	}
+	data, err := os.ReadFile(filename)
+	if err != nil || len(data) == 0 {
+		return nil, err
+	}
+	if !utf8.Valid(data) {
+		return nil, errors.New("expected UTF-8 text")
+	}
+
+	var items []todo
+	for i, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		done := strings.HasPrefix(line, "[+] ")
+		if !done && !strings.HasPrefix(line, "[ ] ") {
+			return nil, fmt.Errorf("line %d must start with [ ] or [+] followed by a space", i+1)
+		}
+		text := line[4:]
+		if strings.TrimSpace(text) == "" || strings.IndexFunc(text, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
+			return nil, fmt.Errorf("line %d must contain printable todo text", i+1)
+		}
+		items = append(items, todo{text: text, done: done})
+	}
+	return items, nil
+}
+
+func saveTodos(filename string, items []todo) error {
+	permissions := os.FileMode(0o600)
+	info, err := os.Lstat(filename)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("expected a regular todo file")
+		}
+		permissions = info.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	// Finish writing beside the destination before replacing it.
+	file, err := os.CreateTemp(filepath.Dir(filename), ".stodo-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(file.Name()) }()
+	writer := bufio.NewWriter(file)
+	for _, item := range items {
+		if _, err = fmt.Fprintln(writer, item.marker()+item.text); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = writer.Flush()
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(file.Name(), permissions); err != nil {
+			return err
+		}
+	}
+	return os.Rename(file.Name(), filename)
+}
+
+func run(args []string) (err error) {
+	var ui app
+	switch len(args) {
+	case 0:
+	case 1:
+		if args[0] == "" {
+			return errors.New("filename must not be empty")
+		}
+		ui.filename = args[0]
+		ui.items, err = loadTodos(ui.filename)
+		if err != nil {
+			return fmt.Errorf("open %q: %w", ui.filename, err)
+		}
+	default:
+		return errors.New("usage: stodo [filename.todo]")
+	}
 	input, output := int(os.Stdin.Fd()), int(os.Stdout.Fd())
 	if !term.IsTerminal(input) || !term.IsTerminal(output) {
 		return errors.New("run STODO in an interactive terminal")
@@ -135,7 +242,6 @@ func run() (err error) {
 	<-escape.C
 	var escapeDeadline <-chan time.Time
 	var decoder keyDecoder
-	var ui app
 	width, height, err := term.GetSize(output)
 	if err != nil {
 		return fmt.Errorf("read terminal size: %w", err)
@@ -234,14 +340,6 @@ func (d *keyDecoder) feed(value rune) (key, bool) {
 
 func sequenceKey(parameters string, end rune) (key, bool) {
 	switch parameters + string(end) {
-	case "A":
-		return keyUp, true
-	case "B":
-		return keyDown, true
-	case "C":
-		return keyRight, true
-	case "D":
-		return keyLeft, true
 	case "H", "1~", "7~":
 		return keyHome, true
 	case "F", "4~", "8~":
@@ -297,6 +395,20 @@ func (a *app) handle(pressed key) (quit bool) {
 	case normal:
 		switch pressed {
 		case 'q':
+			if a.filename != "" {
+				if err := saveTodos(a.filename, a.items); err != nil {
+					var pathErr *os.PathError
+					var linkErr *os.LinkError
+					switch {
+					case errors.As(err, &pathErr):
+						err = pathErr.Err
+					case errors.As(err, &linkErr):
+						err = linkErr.Err
+					}
+					a.saveError = "Save failed: " + err.Error()
+					return false
+				}
+			}
 			return true
 		case 'a':
 			a.mode, a.draft, a.cursor = adding, nil, 0
@@ -311,26 +423,43 @@ func (a *app) handle(pressed key) (quit bool) {
 
 func (a *app) handleSelected(pressed key) {
 	switch pressed {
-	case keyUp:
+	case 'k':
 		a.current = max(0, a.current-1)
-	case keyDown:
+	case 'j':
 		a.current = min(len(a.items)-1, a.current+1)
+	case ctrlK:
+		a.moveSelected(-1)
+	case ctrlJ:
+		a.moveSelected(1)
 	case keyPageUp:
 		a.page = -1
 	case keyPageDown:
 		a.page = 1
-	case 'S':
+	case 'e', 'S':
 		a.mode = editing
-		a.draft = []rune(a.items[a.current].text)
+		a.draft = nil
+		if pressed == 'e' {
+			a.draft = []rune(a.items[a.current].text)
+		}
 		a.cursor = len(a.draft)
 	case 'd':
 		a.mode = confirming
 	case 'D':
 		a.remove()
-	case '+':
+	case 'p', '\r': // Enter sends CR. LF is Ctrl+J.
 		a.items[a.current].done = true
-	case '-':
+	case 'm':
 		a.items[a.current].done = false
+	case ' ':
+		a.items[a.current].done = !a.items[a.current].done
+	}
+}
+
+func (a *app) moveSelected(direction int) {
+	next := a.current + direction
+	if next >= 0 && next < len(a.items) {
+		a.items[a.current], a.items[next] = a.items[next], a.items[a.current]
+		a.current = next
 	}
 }
 
@@ -350,7 +479,7 @@ func (a *app) edit(pressed key) {
 	case keyEscape:
 		a.mode, a.invalid = normal, false
 		a.draft = nil
-	case '\r', '\n':
+	case '\r':
 		text := strings.TrimSpace(string(a.draft))
 		if text == "" {
 			a.invalid = true
@@ -364,9 +493,9 @@ func (a *app) edit(pressed key) {
 		}
 		a.mode, a.invalid = normal, false
 		a.draft = nil
-	case keyLeft:
+	case ctrlB:
 		a.cursor = max(0, a.cursor-1)
-	case keyRight:
+	case ctrlF:
 		a.cursor = min(len(a.draft), a.cursor+1)
 	case keyHome:
 		a.cursor = 0
@@ -381,6 +510,16 @@ func (a *app) edit(pressed key) {
 		if a.cursor < len(a.draft) {
 			a.draft = slices.Delete(a.draft, a.cursor, a.cursor+1)
 		}
+	case ctrlW:
+		start := a.cursor
+		for start > 0 && unicode.IsSpace(a.draft[start-1]) {
+			start--
+		}
+		for start > 0 && !unicode.IsSpace(a.draft[start-1]) {
+			start--
+		}
+		a.draft = slices.Delete(a.draft, start, a.cursor)
+		a.cursor = start
 	default:
 		if pressed >= 0 && unicode.IsPrint(rune(pressed)) {
 			a.insert(rune(pressed))
@@ -391,21 +530,22 @@ func (a *app) edit(pressed key) {
 func (a *app) render(width, height int) string {
 	var frame strings.Builder
 	frame.WriteString("\x1b[?25l\x1b[H\x1b[2J")
-	if width < 8 || height < 2 {
+	footerRows := 1
+	if a.filename != "" {
+		footerRows++
+	}
+	if width < 8 || height <= footerRows {
 		if width > 0 && height > 0 {
 			frame.WriteString(fitText("Too small", width))
 		}
 		return frame.String()
 	}
 
-	visible := height - 1
+	visible := height - footerRows
 	var rows []string
 	var start, end int
 	for i, item := range a.items {
-		marker := "[ ] "
-		if item.done {
-			marker = "[+] "
-		}
+		marker := item.marker()
 		if i == a.current {
 			start = len(rows)
 		}
@@ -436,6 +576,9 @@ func (a *app) render(width, height int) string {
 		frame.WriteString("\x1b[0m")
 	}
 
+	if a.filename != "" {
+		fmt.Fprintf(&frame, "\x1b[%d;1H%s", visible+1, fitText("File: "+strconv.QuoteToGraphic(a.filename), width))
+	}
 	fmt.Fprintf(&frame, "\x1b[%d;1H", height)
 	switch a.mode {
 	case adding, editing:
@@ -461,10 +604,12 @@ func (a *app) render(width, height int) string {
 	case confirming:
 		frame.WriteString(fitText("Delete? y/n", width))
 	default:
-		if len(a.items) == 0 {
+		if a.saveError != "" {
+			frame.WriteString(fitText(a.saveError, width))
+		} else if len(a.items) == 0 {
 			frame.WriteString(fitText("a Add  q Quit", width))
 		} else {
-			frame.WriteString(fitText("↑/↓ Select  a Add  S Edit  d/D Delete  +/- Done/Open  q Quit", width))
+			frame.WriteString(fitText("k/j Select  a Add  e/S Edit  d/D Delete  p/m Done/Open  q Quit", width))
 		}
 	}
 	return frame.String()
