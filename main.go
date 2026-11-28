@@ -20,6 +20,35 @@ import (
 	"golang.org/x/term"
 )
 
+const helpText = `STODO — a keyboard-driven terminal todo list
+
+Usage: stodo [filename.todo]
+       stodo --help
+
+  stodo             Start a temporary list. It is discarded on exit.
+  stodo errands.todo
+                    Open a list. Press q to save and quit. A new file is
+                    created on the first save. Ctrl+C quits without saving.
+
+List controls
+  k / j             Select the previous / next todo
+  K / J             Move the selected todo up / down (Shift+K / Shift+J)
+  Page Up/Page Down Scroll through a long selected todo
+  a                 Add a todo
+  e / S             Edit the selected todo / start with a blank draft
+  d / D             Delete (y confirms, n or Esc cancels) / delete immediately
+  p or Enter / m    Mark done / reopen
+  Space             Toggle completion
+  q                 Quit and save if a file is open
+
+Editing
+  Ctrl+B / Ctrl+F   Move left / right
+  Home / End        Move to the start / end
+  Backspace / Delete  Delete the previous / next character
+  Ctrl+W            Delete the previous word
+  Enter / Esc       Apply the edit / cancel
+`
+
 type key int
 
 const (
@@ -36,8 +65,6 @@ const (
 const (
 	ctrlB key = 'B' & 0x1f
 	ctrlF key = 'F' & 0x1f
-	ctrlJ key = 'J' & 0x1f
-	ctrlK key = 'K' & 0x1f
 	ctrlW key = 'W' & 0x1f
 )
 
@@ -172,6 +199,10 @@ func run(args []string) (err error) {
 	switch len(args) {
 	case 0:
 	case 1:
+		if args[0] == "--help" {
+			_, err := io.WriteString(os.Stdout, helpText)
+			return err
+		}
 		if args[0] == "" {
 			return errors.New("filename must not be empty")
 		}
@@ -181,7 +212,7 @@ func run(args []string) (err error) {
 			return fmt.Errorf("open %q: %w", ui.filename, err)
 		}
 	default:
-		return errors.New("usage: stodo [filename.todo]")
+		return errors.New("usage: stodo [filename.todo]; see stodo --help")
 	}
 	input, output := int(os.Stdin.Fd()), int(os.Stdout.Fd())
 	if !term.IsTerminal(input) || !term.IsTerminal(output) {
@@ -427,9 +458,9 @@ func (a *app) handleSelected(pressed key) {
 		a.current = max(0, a.current-1)
 	case 'j':
 		a.current = min(len(a.items)-1, a.current+1)
-	case ctrlK:
+	case 'K':
 		a.moveSelected(-1)
-	case ctrlJ:
+	case 'J':
 		a.moveSelected(1)
 	case keyPageUp:
 		a.page = -1
@@ -446,7 +477,7 @@ func (a *app) handleSelected(pressed key) {
 		a.mode = confirming
 	case 'D':
 		a.remove()
-	case 'p', '\r': // Enter sends CR. LF is Ctrl+J.
+	case 'p', '\r':
 		a.items[a.current].done = true
 	case 'm':
 		a.items[a.current].done = false
@@ -609,7 +640,7 @@ func (a *app) render(width, height int) string {
 		} else if len(a.items) == 0 {
 			frame.WriteString(fitText("a Add  q Quit", width))
 		} else {
-			frame.WriteString(fitText("k/j Select  a Add  e/S Edit  d/D Delete  p/m Done/Open  q Quit", width))
+			frame.WriteString(fitText("k/j Select  K/J Move  a Add  e/S Edit  d/D Delete  p/m Done/Open  q Quit", width))
 		}
 	}
 	return frame.String()

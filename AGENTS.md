@@ -7,6 +7,7 @@
 - Prefer the Go standard library. If avoiding a third-party dependency would require substantial boilerplate, explain the tradeoff and ask the user before adding it.
 - `golang.org/x/term` is approved for terminal input mode and terminal sizing.
 - Keep `README.md` short and user-facing. Document how to build and install `stodo` from source and how to use it.
+- Keep `stodo --help` in sync with the controls. Print usage, an example, and save behavior without requiring an interactive terminal.
 
 ## Files
 
@@ -27,7 +28,7 @@
 | Key | Action |
 | --- | --- |
 | `k` / `j` | Select the previous / next item. |
-| Ctrl+K / Ctrl+J | Move the selected item one position up / down and keep it selected. |
+| `K` / `J` (Shift+K / Shift+J) | Move the selected item one position up / down and keep it selected. |
 | `e` | Edit the selected item with its current text prefilled. |
 | `S` | Edit the selected item from a blank draft. Keep the original until submission. |
 | `a` | Start editing a new item. Append and select it when submitted. |
@@ -43,7 +44,7 @@
 - Accept single-line input. Use Ctrl+B and Ctrl+F to move left and right. Backspace deletes the preceding character. Ctrl+W deletes preceding whitespace and the preceding word up to the next word boundary.
 - `Enter` submits and returns to normal mode. Reject empty or whitespace-only text and stay in edit mode.
 - `Esc` discards the pending edit and returns to normal mode. Canceling a new item leaves the list unchanged.
-- Keep arrow keys unbound in both modes. In raw input, distinguish Enter (CR) from Ctrl+J (LF).
+- Keep arrow keys unbound in both modes.
 
 ## Verify before shipping
 

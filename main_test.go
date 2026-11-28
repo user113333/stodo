@@ -11,15 +11,15 @@ import (
 
 func TestSelectionAndCompletion(t *testing.T) {
 	a := app{items: []todo{{text: "first"}, {text: "second"}, {text: "third"}}}
-	a.handle(ctrlK)
+	a.handle('K')
 	a.handle('j')
-	a.handle(ctrlK)
+	a.handle('K')
 	if a.current != 0 || a.items[0].text != "second" {
-		t.Fatalf("Ctrl+K should move the selected item up: %+v", a)
+		t.Fatalf("K should move the selected item up: %+v", a)
 	}
-	a.handle(ctrlJ)
+	a.handle('J')
 	if a.current != 1 || a.items[1].text != "second" {
-		t.Fatalf("Ctrl+J should move the selected item down: %+v", a)
+		t.Fatalf("J should move the selected item down: %+v", a)
 	}
 	a.handle('k')
 	for _, step := range []struct {
@@ -39,7 +39,7 @@ func TestSelectionAndCompletion(t *testing.T) {
 		t.Fatalf("confirmed deletion should select the next item: %+v", a)
 	}
 	a.handle('j')
-	a.handle(ctrlJ)
+	a.handle('J')
 	a.handle('D')
 	if a.current != 0 || len(a.items) != 1 || a.items[0].text != "second" {
 		t.Fatalf("deleting the last item should select the previous one: %+v", a)

@@ -1,4 +1,4 @@
-# STODO 0.2
+# STODO 0.3
 
 STODO is a keyboard-driven todo list for Linux and Windows terminals.
 
@@ -26,6 +26,7 @@ To run `stodo` from any directory, place `stodo.exe` in a directory on your `PAT
 
 ## Use
 
+- Run `stodo --help` for examples and keyboard shortcuts.
 - Run `stodo` for a temporary list that is discarded on exit.
 - Run `stodo filename.todo` to open a list. Press `q` to save and quit. If the file is missing, STODO creates it when you save. The status bar shows the file path. If saving fails, the list stays open so you can retry.
 - Todo files use plain UTF-8 with one item per line, such as `[ ] Make pizza` or `[+] Buy flour`.
@@ -35,7 +36,7 @@ To run `stodo` from any directory, place `stodo.exe` in a directory on your `PAT
 | Key | Action |
 | --- | --- |
 | `k` / `j` | Select the previous / next todo |
-| Ctrl+K / Ctrl+J | Move the selected todo up / down |
+| `K` / `J` (Shift+K / Shift+J) | Move the selected todo up / down |
 | Page Up / Page Down | Scroll through a selected todo that exceeds the screen height |
 | `a` | Add a todo |
 | `e` / `S` | Edit the selected text / start with a blank draft |
