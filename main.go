@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -13,40 +15,25 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v3"
 )
 
-const helpText = `STODO — a keyboard-driven terminal todo list
+const usage = "Usage: stodo [options] [file]"
 
-Usage: stodo [filename.todo]
-       stodo --help
+const helpText = usage + `
 
-  stodo             Start a temporary list. It is discarded on exit.
-  stodo errands.todo
-                    Open a list. Press q to save and quit. A new file is
-                    created on the first save. Ctrl+C quits without saving.
-
-List controls
-  k / j             Select the previous / next todo
-  K / J             Move the selected todo up / down (Shift+K / Shift+J)
-  Page Up/Page Down Scroll through a long selected todo
-  a                 Add a todo
-  e / S             Edit the selected todo / start with a blank draft
-  d / D             Delete (y confirms, n or Esc cancels) / delete immediately
-  p or Enter / m    Mark done / reopen
-  Space             Toggle completion
-  q                 Quit and save if a file is open
-
-Editing
-  Ctrl+B / Ctrl+F   Move left / right
-  Home / End        Move to the start / end
-  Backspace / Delete  Delete the previous / next character
-  Ctrl+W            Delete the previous word
-  Enter / Esc       Apply the edit / cancel
+Options:
+  -h, --help           Show available options
+  -a, --archive        Open the global archive
+  -r, --read-only      Open in read-only mode
+  -n, --no-completion  Disable text completion
 `
+
+const archiveTimeLayout = "2006-01-02 15:04:05"
 
 type key int
 
@@ -57,6 +44,10 @@ const (
 	keyDelete
 	keyPageUp
 	keyPageDown
+	keyWordLeft
+	keyWordRight
+	keyDeleteWordRight
+	keyInterrupt
 )
 
 const (
@@ -71,26 +62,55 @@ const (
 	normal mode = iota
 	adding
 	editing
-	confirming
 )
 
+type confirmation int
+
+const (
+	noConfirmation confirmation = iota
+	confirmDelete
+	confirmEditing
+	confirmExit
+)
+
+var confirmationMessages = [...]string{
+	confirmDelete:  "Delete? (y/n)",
+	confirmEditing: "Disable read-only mode and allow editing? (y/n)",
+	confirmExit:    "Exit without saving? Unsaved changes will be lost. (y/n)",
+}
+
+type todoState int
+
+const (
+	open todoState = iota
+	completed
+	readyForArchive
+)
+
+var markers = [...]string{"[ ] ", "[+] ", "[x] "}
+
 type todo struct {
-	text string
-	done bool
+	text  string
+	state todoState
 }
 
 type app struct {
-	filename  string
-	saveError string
-	items     []todo
-	current   int
-	top       int
-	page      int
-	mode      mode
-	draft     []rune
-	cursor    int
-	invalid   bool
-	pasting   bool
+	archiveView     bool
+	originalArchive archiveFile
+	completions     []string
+	readOnly        bool
+	pending         confirmation
+	filename        string
+	saveError       string
+	items           []todo
+	current         int
+	top             int
+	page            int
+	mode            mode
+	draft           []rune
+	cursor          int
+	invalid         bool
+	pasting         bool
 }
 
 func main() {
@@ -101,24 +121,36 @@ func main() {
 }
 
 func (item todo) marker() string {
-	if item.done {
-		return "[+] "
+	return markers[item.state]
+}
+
+func readTodoFile(filename string) ([]byte, time.Time, error) {
+	info, err := os.Lstat(filename)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, time.Time{}, nil
 	}
-	return "[ ] "
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, time.Time{}, errors.New("expected a regular todo file")
+	}
+
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	data, err := io.ReadAll(file)
+	return data, info.ModTime(), err
 }
 
 func loadTodos(filename string) ([]todo, error) {
-	info, err := os.Lstat(filename)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("expected a regular todo file")
-	}
-	data, err := os.ReadFile(filename)
+	data, _, err := readTodoFile(filename)
 	if err != nil || len(data) == 0 {
 		return nil, err
 	}
@@ -129,15 +161,16 @@ func loadTodos(filename string) ([]todo, error) {
 	var items []todo
 	for i, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
 		line = strings.TrimSuffix(line, "\r")
-		done := strings.HasPrefix(line, "[+] ")
-		if !done && !strings.HasPrefix(line, "[ ] ") {
-			return nil, fmt.Errorf("line %d must start with [ ] or [+] followed by a space", i+1)
+		marker := line[:min(len(line), 4)]
+		state := slices.Index(markers[:], marker)
+		if state < 0 {
+			return nil, fmt.Errorf("line %d must start with [ ], [+], or [x] followed by a space", i+1)
 		}
 		text := line[4:]
 		if strings.TrimSpace(text) == "" || strings.IndexFunc(text, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
 			return nil, fmt.Errorf("line %d must contain printable todo text", i+1)
 		}
-		items = append(items, todo{text: text, done: done})
+		items = append(items, todo{text: text, state: todoState(state)})
 	}
 	return items, nil
 }
@@ -183,25 +216,385 @@ func saveTodos(filename string, items []todo) error {
 	return os.Rename(file.Name(), filename)
 }
 
-func run(args []string) (err error) {
-	var ui app
-	switch len(args) {
-	case 0:
-	case 1:
-		if args[0] == "--help" {
-			_, err := io.WriteString(os.Stdout, helpText)
-			return err
+func archivePath() (string, error) {
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(config, "stodo", "archive.todo"), nil
+}
+
+type archiveFile struct {
+	items    []todo
+	data     []byte
+	modified time.Time
+}
+
+func loadArchive(filename string) (archiveFile, error) {
+	data, modified, err := readTodoFile(filename)
+	if err != nil {
+		return archiveFile{}, err
+	}
+	archive := archiveFile{data: data, modified: modified}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimLeftFunc(strings.TrimSuffix(line, "\r"), unicode.IsSpace)
+		if line == "" {
+			continue
 		}
-		if args[0] == "" {
-			return errors.New("filename must not be empty")
+		// Keep damaged text visible without passing control bytes to the terminal.
+		line = strings.Map(func(r rune) rune {
+			switch {
+			case r == '\t':
+				return ' '
+			case unicode.IsControl(r):
+				return utf8.RuneError
+			default:
+				return r
+			}
+		}, line)
+		item := todo{text: line}
+		if strings.HasPrefix(line, "[") {
+			marker, size := utf8.DecodeRuneInString(line[1:])
+			end := 1 + size
+			if end < len(line) && line[end] == ']' {
+				rest := line[end+1:]
+				text := strings.TrimLeftFunc(rest, unicode.IsSpace)
+				state := slices.Index(markers[:], line[:end+1]+" ")
+				switch {
+				case state >= 0:
+					item.state = todoState(state)
+					if text != "" {
+						item.text = text
+					}
+				case text != "" && len(text) < len(rest):
+					// A one-character symbol or [X] is marker-like. Keep
+					// ambiguous letter/number tags unless a timestamp follows.
+					stamp, _ := archiveTimestamp(text)
+					if marker == 'X' || unicode.IsPunct(marker) || unicode.IsSymbol(marker) || !stamp.IsZero() {
+						item.text = text
+					}
+				}
+			}
 		}
-		ui.filename = args[0]
-		ui.items, err = loadTodos(ui.filename)
+		archive.items = append(archive.items, item)
+	}
+	recoverArchive(archive.items, modified)
+	return archive, nil
+}
+
+func archiveTimestamp(text string) (time.Time, string) {
+	size := len(archiveTimeLayout)
+	if len(text) < size {
+		return time.Time{}, text
+	}
+	rest := text[size:]
+	description := strings.TrimLeftFunc(rest, unicode.IsSpace)
+	if rest != "" && len(description) == len(rest) {
+		return time.Time{}, text
+	}
+	stamp, err := time.ParseInLocation(archiveTimeLayout, text[:size], time.Local)
+	if err != nil {
+		return time.Time{}, text
+	}
+	return stamp, description
+}
+
+// Recover ISO-shaped dates and partial clocks while leaving ordinary text alone.
+func recoverTimestamp(text string) (time.Time, string) {
+	if stamp, description := archiveTimestamp(text); !stamp.IsZero() {
+		return stamp, description
+	}
+	end := strings.IndexFunc(text, unicode.IsSpace)
+	if end < 0 {
+		end = len(text)
+	}
+	if end != len("2006-01-02") {
+		return time.Time{}, text
+	}
+	date, rest := text[:end], strings.TrimLeftFunc(text[end:], unicode.IsSpace)
+	stamp, err := time.ParseInLocation("2006-01-02", date, time.Local)
+	end = strings.IndexFunc(rest, unicode.IsSpace)
+	if end < 0 {
+		end = len(rest)
+	}
+	if end > 0 && rest[0] >= '0' && rest[0] <= '9' {
+		parts := strings.Split(rest[:end], ":")
+		if len(parts) >= 2 && len(parts) <= 3 && len(parts[0]) <= 2 && len(parts[1]) <= 2 && (len(parts) == 2 || len(parts[2]) <= 2) {
+			description := strings.TrimLeftFunc(rest[end:], unicode.IsSpace)
+			if err == nil {
+				var clock [3]int
+				for i, part := range parts {
+					value, parseErr := strconv.Atoi(part)
+					if parseErr == nil && value >= 0 && value < [3]int{24, 60, 60}[i] {
+						clock[i] = value
+					}
+				}
+				return time.Date(stamp.Year(), stamp.Month(), stamp.Day(), clock[0], clock[1], clock[2], 0, time.Local), description
+			}
+			if date[4] == '-' && date[7] == '-' && strings.IndexFunc(date, func(r rune) bool { return r != '-' && (r < '0' || r > '9') }) < 0 {
+				return time.Time{}, description
+			}
+		}
+	}
+	if err == nil {
+		return stamp, rest
+	}
+	return time.Time{}, text
+}
+
+func recoverArchive(items []todo, fallback time.Time) {
+	stamps := make([]time.Time, len(items))
+	for i, item := range items {
+		stamp, description := recoverTimestamp(item.text)
+		if description != "" {
+			stamps[i], items[i].text = stamp, description
+		}
+	}
+	var before time.Time
+	for i := 0; i < len(stamps); {
+		if !stamps[i].IsZero() {
+			before = stamps[i]
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(stamps) && stamps[end].IsZero() {
+			end++
+		}
+		for j := i; j < end; j++ {
+			switch {
+			case !before.IsZero() && end < len(stamps):
+				delta := stamps[end].Unix() - before.Unix()
+				stamps[j] = time.Unix(before.Unix()+delta*int64(j-i+1)/int64(end-i+1), 0)
+			case !before.IsZero():
+				stamps[j] = before
+			case end < len(stamps):
+				stamps[j] = stamps[end]
+			default:
+				stamps[j] = fallback
+			}
+		}
+		i = end
+	}
+	for i, stamp := range stamps {
+		items[i].text = stamp.Local().Format(archiveTimeLayout) + " " + items[i].text
+	}
+}
+
+func sortArchive(items []todo) {
+	// Normalized timestamps have a fixed width and sort lexicographically.
+	slices.SortStableFunc(items, func(a, b todo) int {
+		return cmp.Compare(b.text[:len(archiveTimeLayout)], a.text[:len(archiveTimeLayout)])
+	})
+}
+
+// Serialize archive writers across STODO processes, including archive editors.
+func updateArchive(filename string, update func(archiveFile) ([]todo, error)) error {
+	if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
+		return err
+	}
+	lock := filename + ".lock"
+	if err := os.Mkdir(lock, 0700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("archive is locked by another save or a stale lock at %q", lock)
+		}
+		return err
+	}
+	defer func() { _ = os.Remove(lock) }()
+
+	current, err := loadArchive(filename)
+	if err != nil {
+		return err
+	}
+	items, err := update(current)
+	if err != nil {
+		return err
+	}
+	sortArchive(items)
+	return saveTodos(filename, items)
+}
+
+func sameTodoPath(first, second string) bool {
+	firstAbs, firstErr := filepath.Abs(first)
+	secondAbs, secondErr := filepath.Abs(second)
+	if firstErr == nil && secondErr == nil && (firstAbs == secondAbs || runtime.GOOS == "windows" && strings.EqualFold(firstAbs, secondAbs)) {
+		return true
+	}
+	// Compare resolved parent directories even if both files are missing.
+	firstDir, firstErr := os.Stat(filepath.Dir(first))
+	secondDir, secondErr := os.Stat(filepath.Dir(second))
+	firstBase, secondBase := filepath.Base(first), filepath.Base(second)
+	sameBase := firstBase == secondBase || (runtime.GOOS == "windows" && strings.EqualFold(firstBase, secondBase))
+	if sameBase && firstErr == nil && secondErr == nil && os.SameFile(firstDir, secondDir) {
+		return true
+	}
+	firstFile, firstErr := os.Stat(first)
+	secondFile, secondErr := os.Stat(second)
+	return firstErr == nil && secondErr == nil && os.SameFile(firstFile, secondFile)
+}
+
+func (a *app) save(now time.Time) error {
+	if a.archiveView {
+		if slices.Equal(a.items, a.originalArchive.items) {
+			return nil
+		}
+		return updateArchive(a.filename, func(current archiveFile) ([]todo, error) {
+			if !bytes.Equal(current.data, a.originalArchive.data) {
+				return nil, errors.New("archive changed on disk; reopen it before editing again")
+			}
+			fallback := current.modified
+			if fallback.IsZero() {
+				fallback = now
+			}
+			items := slices.Clone(a.items)
+			recoverArchive(items, fallback)
+			return items, nil
+		})
+	}
+
+	var batch []todo
+	for i := len(a.items) - 1; i >= 0; i-- {
+		if item := a.items[i]; item.state == readyForArchive {
+			item.text = now.Local().Format(archiveTimeLayout) + " " + item.text
+			item.state = open
+			batch = append(batch, item)
+		}
+	}
+	if len(batch) > 0 {
+		filename, err := archivePath()
 		if err != nil {
-			return fmt.Errorf("open %q: %w", ui.filename, err)
+			return fmt.Errorf("find archive: %w", err)
 		}
-	default:
-		return errors.New("usage: stodo [filename.todo]; see stodo --help")
+		err = updateArchive(filename, func(current archiveFile) ([]todo, error) {
+			if a.filename != "" && sameTodoPath(a.filename, filename) {
+				return nil, errors.New("active file is the archive; open it with stodo --archive")
+			}
+			return append(batch, current.items...), nil
+		})
+		if err != nil {
+			return fmt.Errorf("archive tasks: %w", err)
+		}
+
+		// This batch is already on disk. Remove it from the session before
+		// saving the active file so retries can only transfer new batches.
+		next := 0
+		for _, item := range a.items[:a.current] {
+			if item.state != readyForArchive {
+				next++
+			}
+		}
+		a.items = slices.DeleteFunc(a.items, func(item todo) bool { return item.state == readyForArchive })
+		a.current = max(0, min(next, len(a.items)-1))
+	}
+	if a.filename != "" {
+		if err := saveTodos(a.filename, a.items); err != nil {
+			if len(batch) > 0 {
+				return fmt.Errorf("archive saved, but active file failed: %w", err)
+			}
+			return fmt.Errorf("active file: %w", err)
+		}
+	}
+	return nil
+}
+
+type options struct {
+	filename     string
+	help         bool
+	archive      bool
+	readOnly     bool
+	noCompletion bool
+}
+
+func parseOptions(args []string) (options, error) {
+	var opts options
+	positional := false
+	for _, arg := range args {
+		if !positional && strings.HasPrefix(arg, "-") {
+			switch arg {
+			case "--":
+				positional = true
+			case "-h", "--help":
+				opts.help = true
+			case "-a", "--archive":
+				opts.archive = true
+			case "-r", "--read-only":
+				opts.readOnly = true
+			case "-n", "--no-completion":
+				opts.noCompletion = true
+			default:
+				return options{}, fmt.Errorf("unknown option %q\n%s", arg, usage)
+			}
+			continue
+		}
+		if arg == "" || opts.filename != "" {
+			return options{}, fmt.Errorf("expected at most one nonempty filename\n%s", usage)
+		}
+		opts.filename = arg
+	}
+	if opts.help && (opts.archive || opts.readOnly || opts.noCompletion || opts.filename != "") {
+		return options{}, fmt.Errorf("help must be requested on its own\n%s", usage)
+	}
+	if opts.archive && opts.filename != "" {
+		return options{}, fmt.Errorf("cannot combine archive selection with a filename\n%s", usage)
+	}
+	return opts, nil
+}
+
+func openApp(opts options) (app, error) {
+	ui := app{filename: opts.filename, readOnly: opts.readOnly}
+	var filename string
+	if opts.archive || !opts.noCompletion || opts.filename != "" {
+		var err error
+		filename, err = archivePath()
+		if err != nil && (opts.archive || !opts.noCompletion) {
+			return app{}, fmt.Errorf("find archive: %w", err)
+		}
+	}
+	if opts.archive || (filename != "" && opts.filename != "" && sameTodoPath(opts.filename, filename)) {
+		ui.filename, ui.archiveView, ui.readOnly = filename, true, true
+	}
+	if ui.archiveView || !opts.noCompletion {
+		archive, err := loadArchive(filename)
+		if err != nil {
+			return app{}, fmt.Errorf("open archive %q: %w", filename, err)
+		}
+		if ui.archiveView {
+			ui.items, ui.originalArchive = slices.Clone(archive.items), archive
+		}
+		if !opts.noCompletion {
+			candidates := archive.items
+			if ui.archiveView {
+				// Keep the archive's on-disk order in the editor and its baseline.
+				candidates = slices.Clone(candidates)
+			}
+			sortArchive(candidates)
+			for _, item := range candidates {
+				ui.completions = append(ui.completions, item.text[len(archiveTimeLayout)+1:])
+			}
+		}
+	}
+	if !ui.archiveView && ui.filename != "" {
+		items, err := loadTodos(ui.filename)
+		if err != nil {
+			return app{}, fmt.Errorf("open %q: %w", ui.filename, err)
+		}
+		ui.items = items
+	}
+	return ui, nil
+}
+
+func run(args []string) error {
+	opts, err := parseOptions(args)
+	if err != nil {
+		return err
+	}
+	if opts.help {
+		_, err := io.WriteString(os.Stdout, helpText)
+		return err
+	}
+	ui, err := openApp(opts)
+	if err != nil {
+		return err
 	}
 	// Keep the interactive UI on a console, even when tcell could open
 	// a controlling terminal independently of redirected standard streams.
@@ -235,8 +628,13 @@ func run(args []string) (err error) {
 	events := screen.EventQ()
 	for {
 		select {
-		case <-signals:
-			return nil
+		case sig := <-signals:
+			if sig != os.Interrupt {
+				return nil
+			}
+			ui.handle(keyInterrupt)
+			ui.render(screen)
+			screen.Show()
 		case event, ok := <-events:
 			if !ok {
 				return nil
@@ -270,7 +668,8 @@ func (a *app) handleEvent(event tcell.Event) bool {
 	case *tcell.EventPaste:
 		a.pasting = event.Start()
 	case *tcell.EventKey:
-		if !a.pasting && event.Modifiers()&(tcell.ModAlt|tcell.ModMeta|tcell.ModHyper) != 0 {
+		mod := event.Modifiers()
+		if !a.pasting && mod&(tcell.ModAlt|tcell.ModMeta|tcell.ModHyper) != 0 {
 			return false
 		}
 		switch event.Key() {
@@ -284,7 +683,7 @@ func (a *app) handleEvent(event tcell.Event) bool {
 				}
 			}
 		case tcell.KeyCtrlC:
-			return true
+			return a.handle(keyInterrupt)
 		case tcell.KeyEnter:
 			return a.handle('\r')
 		case tcell.KeyCtrlJ:
@@ -294,13 +693,31 @@ func (a *app) handleEvent(event tcell.Event) bool {
 		case tcell.KeyEsc:
 			return a.handle(keyEscape)
 		case tcell.KeyBackspace, tcell.KeyBackspace2:
+			if mod&tcell.ModCtrl != 0 {
+				return a.handle(ctrlW)
+			}
 			return a.handle('\b')
 		case tcell.KeyDelete:
+			if mod&tcell.ModCtrl != 0 {
+				return a.handle(keyDeleteWordRight)
+			}
 			return a.handle(keyDelete)
-		case tcell.KeyHome:
+		case tcell.KeyHome, tcell.KeyCtrlA:
 			return a.handle(keyHome)
-		case tcell.KeyEnd:
+		case tcell.KeyEnd, tcell.KeyCtrlE:
 			return a.handle(keyEnd)
+		case tcell.KeyCtrlD:
+			return a.handle(keyDelete)
+		case tcell.KeyLeft:
+			if mod&tcell.ModCtrl != 0 {
+				return a.handle(keyWordLeft)
+			}
+			return a.handle(ctrlB)
+		case tcell.KeyRight:
+			if mod&tcell.ModCtrl != 0 {
+				return a.handle(keyWordRight)
+			}
+			return a.handle(ctrlF)
 		case tcell.KeyPgUp:
 			return a.handle(keyPageUp)
 		case tcell.KeyPgDn:
@@ -316,9 +733,14 @@ func (a *app) handleEvent(event tcell.Event) bool {
 	return false
 }
 
-func (a *app) handle(pressed key) (quit bool) {
+func (a *app) handle(pressed key) bool {
+	if pressed == keyInterrupt {
+		// Replace any existing prompt, leaving the underlying mode intact.
+		a.pending = confirmExit
+		return false
+	}
 	if a.pasting {
-		if a.mode == adding || a.mode == editing {
+		if a.pending == noConfirmation && (a.mode == adding || a.mode == editing) {
 			if pressed == '\r' || pressed == '\n' || pressed == '\t' {
 				pressed = ' '
 			}
@@ -328,42 +750,54 @@ func (a *app) handle(pressed key) (quit bool) {
 		}
 		return false
 	}
+	if a.pending != noConfirmation {
+		return a.handleConfirmation(pressed)
+	}
 
 	switch a.mode {
 	case adding, editing:
 		a.edit(pressed)
-	case confirming:
-		switch pressed {
-		case 'y':
-			a.remove()
-			a.mode = normal
-		case 'n', keyEscape:
-			a.mode = normal
-		}
 	case normal:
 		switch pressed {
 		case 'q':
-			if a.filename != "" {
-				if err := saveTodos(a.filename, a.items); err != nil {
-					var pathErr *os.PathError
-					var linkErr *os.LinkError
-					switch {
-					case errors.As(err, &pathErr):
-						err = pathErr.Err
-					case errors.As(err, &linkErr):
-						err = linkErr.Err
-					}
-					a.saveError = "Save failed: " + err.Error()
-					return false
-				}
+			if err := a.save(time.Now()); err != nil {
+				a.saveError = "Save failed: " + err.Error()
+				return false
 			}
 			return true
+		case 'r':
+			if a.readOnly {
+				a.pending = confirmEditing
+			} else {
+				a.readOnly = true
+			}
 		case 'a':
-			a.mode, a.draft, a.cursor = adding, nil, 0
+			if !a.readOnly {
+				a.mode, a.draft, a.cursor = adding, nil, 0
+			}
 		default:
 			if len(a.items) > 0 {
 				a.handleSelected(pressed)
 			}
+		}
+	}
+	return false
+}
+
+func (a *app) handleConfirmation(pressed key) bool {
+	switch pressed {
+	case 'n', keyEscape:
+		a.pending = noConfirmation
+	case 'y':
+		action := a.pending
+		a.pending = noConfirmation
+		switch action {
+		case confirmDelete:
+			a.remove()
+		case confirmEditing:
+			a.readOnly = false
+		case confirmExit:
+			return true
 		}
 	}
 	return false
@@ -375,14 +809,20 @@ func (a *app) handleSelected(pressed key) {
 		a.current = max(0, a.current-1)
 	case 'j':
 		a.current = min(len(a.items)-1, a.current+1)
-	case 'K':
-		a.moveSelected(-1)
-	case 'J':
-		a.moveSelected(1)
 	case keyPageUp:
 		a.page = -1
 	case keyPageDown:
 		a.page = 1
+	}
+	if a.readOnly {
+		return
+	}
+
+	switch pressed {
+	case 'K':
+		a.moveSelected(-1)
+	case 'J':
+		a.moveSelected(1)
 	case 'e', 'S':
 		a.mode = editing
 		a.draft = nil
@@ -391,15 +831,17 @@ func (a *app) handleSelected(pressed key) {
 		}
 		a.cursor = len(a.draft)
 	case 'd':
-		a.mode = confirming
+		a.pending = confirmDelete
 	case 'D':
 		a.remove()
 	case 'p', '\r':
-		a.items[a.current].done = true
+		a.items[a.current].state = completed
 	case 'm':
-		a.items[a.current].done = false
+		a.items[a.current].state = open
+	case 'x':
+		a.items[a.current].state = readyForArchive
 	case ' ':
-		a.items[a.current].done = !a.items[a.current].done
+		a.items[a.current].state = (a.items[a.current].state + 1) % todoState(len(markers))
 	}
 }
 
@@ -422,6 +864,31 @@ func (a *app) insert(value rune) {
 	a.invalid = false
 }
 
+func (a *app) suggestion() string {
+	if len(a.completions) == 0 || (a.mode != adding && a.mode != editing) || a.pending != noConfirmation || a.cursor != len(a.draft) {
+		return ""
+	}
+	prefix := string(a.draft)
+	if a.archiveView {
+		_, prefix = recoverTimestamp(prefix)
+	}
+	if count := utf8.RuneCountInString(prefix); count >= 3 {
+		for _, candidate := range a.completions {
+			runes := 0
+			for end := range candidate {
+				if runes == count {
+					if strings.EqualFold(prefix, candidate[:end]) {
+						return candidate[end:]
+					}
+					break
+				}
+				runes++
+			}
+		}
+	}
+	return ""
+}
+
 func (a *app) edit(pressed key) {
 	switch pressed {
 	case keyEscape:
@@ -433,6 +900,9 @@ func (a *app) edit(pressed key) {
 			a.invalid = true
 			return
 		}
+		if a.archiveView {
+			text = a.archiveDraft(text, time.Now())
+		}
 		if a.mode == adding {
 			a.items = append(a.items, todo{text: text})
 			a.current = len(a.items) - 1
@@ -441,10 +911,19 @@ func (a *app) edit(pressed key) {
 		}
 		a.mode, a.invalid = normal, false
 		a.draft = nil
+	case '\t':
+		if suggestion := a.suggestion(); suggestion != "" {
+			a.draft = append(a.draft, []rune(suggestion)...)
+			a.cursor, a.invalid = len(a.draft), false
+		}
 	case ctrlB:
 		a.cursor = max(0, a.cursor-1)
 	case ctrlF:
 		a.cursor = min(len(a.draft), a.cursor+1)
+	case keyWordLeft:
+		a.cursor = wordLeft(a.draft, a.cursor)
+	case keyWordRight:
+		a.cursor = wordRight(a.draft, a.cursor)
 	case keyHome:
 		a.cursor = 0
 	case keyEnd:
@@ -459,15 +938,11 @@ func (a *app) edit(pressed key) {
 			a.draft = slices.Delete(a.draft, a.cursor, a.cursor+1)
 		}
 	case ctrlW:
-		start := a.cursor
-		for start > 0 && unicode.IsSpace(a.draft[start-1]) {
-			start--
-		}
-		for start > 0 && !unicode.IsSpace(a.draft[start-1]) {
-			start--
-		}
+		start := wordLeft(a.draft, a.cursor)
 		a.draft = slices.Delete(a.draft, start, a.cursor)
 		a.cursor = start
+	case keyDeleteWordRight:
+		a.draft = slices.Delete(a.draft, a.cursor, wordRight(a.draft, a.cursor))
 	default:
 		if pressed >= 0 && unicode.IsPrint(rune(pressed)) {
 			a.insert(rune(pressed))
@@ -475,31 +950,104 @@ func (a *app) edit(pressed key) {
 	}
 }
 
+func (a *app) archiveDraft(text string, now time.Time) string {
+	if stamp, description := archiveTimestamp(text); !stamp.IsZero() && description != "" {
+		return text
+	}
+	_, description := recoverTimestamp(text)
+	if a.mode == adding {
+		if description == "" {
+			description = text
+		}
+		return now.Local().Format(archiveTimeLayout) + " " + description
+	}
+	if description == text {
+		if original, _ := archiveTimestamp(a.items[a.current].text); !original.IsZero() {
+			return original.Format(archiveTimeLayout) + " " + text
+		}
+	}
+	return text
+}
+
+func wordLeft(text []rune, cursor int) int {
+	for cursor > 0 && unicode.IsSpace(text[cursor-1]) {
+		cursor--
+	}
+	for cursor > 0 && !unicode.IsSpace(text[cursor-1]) {
+		cursor--
+	}
+	return cursor
+}
+
+func wordRight(text []rune, cursor int) int {
+	for cursor < len(text) && !unicode.IsSpace(text[cursor]) {
+		cursor++
+	}
+	for cursor < len(text) && unicode.IsSpace(text[cursor]) {
+		cursor++
+	}
+	return cursor
+}
+
 func (a *app) render(screen tcell.Screen) {
 	width, height := screen.Size()
 	screen.Clear()
 	screen.HideCursor()
-	footerRows := 1
+	var status string
+	if a.archiveView {
+		status = "ARCHIVE | EDITABLE"
+		if a.readOnly {
+			status = "ARCHIVE | READ ONLY"
+		}
+	} else if a.readOnly {
+		status = "Read-only"
+	}
 	if a.filename != "" {
+		if status != "" {
+			status += "  "
+		}
+		status += "File: " + strconv.QuoteToGraphic(a.filename)
+	}
+	footerRows := 1
+	if status != "" {
 		footerRows++
 	}
 	if width < 8 || height <= footerRows {
 		if width > 0 && height > 0 {
-			screen.PutStr(0, 0, "Too small")
+			if a.archiveView {
+				screen.PutStr(0, 0, status)
+			} else {
+				screen.PutStr(0, 0, "Too small")
+			}
 		}
 		return
 	}
 
+	var widths tcell.CellBuffer
+	widths.Resize(2, 1)
+	var promptLines []string
+	if a.pending != noConfirmation {
+		promptLines = wrapText(confirmationMessages[a.pending], width, &widths)
+		if len(promptLines) > height-footerRows {
+			promptLines = append(promptLines[:height-footerRows], "(y/n)")
+		}
+		footerRows += len(promptLines) - 1
+	}
 	visible := height - footerRows
-	var rows []string
+	type listRow struct {
+		marker string
+		text   string
+		strike bool
+	}
+	var rows []listRow
 	var start, end int
 	for i, item := range a.items {
 		marker := item.marker()
 		if i == a.current {
 			start = len(rows)
 		}
-		for _, line := range wrapText(item.text, width-4) {
-			rows = append(rows, marker+line)
+		for _, line := range wrapText(item.text, width-4, &widths) {
+			rows = append(rows, listRow{marker, line, item.state == readyForArchive})
 			marker = "    "
 		}
 		if i == a.current {
@@ -518,11 +1066,19 @@ func (a *app) render(screen tcell.Screen) {
 	a.page = 0
 	for index := a.top; index < min(a.top+visible, len(rows)); index++ {
 		style := tcell.StyleDefault.Reverse(index >= start && index < end)
-		screen.PutStrStyled(0, index-a.top, rows[index], style)
+		row := rows[index]
+		screen.PutStrStyled(0, index-a.top, row.marker, style)
+		screen.PutStrStyled(4, index-a.top, row.text, style.StrikeThrough(row.strike))
 	}
 
-	if a.filename != "" {
-		screen.PutStr(0, visible, "File: "+strconv.QuoteToGraphic(a.filename))
+	if status != "" {
+		screen.PutStr(0, visible, status)
+	}
+	if len(promptLines) > 0 {
+		for i, line := range promptLines {
+			screen.PutStr(0, height-len(promptLines)+i, line)
+		}
+		return
 	}
 	footer := height - 1
 	switch a.mode {
@@ -532,39 +1088,38 @@ func (a *app) render(screen tcell.Screen) {
 			prompt = "Edit: "
 		}
 		if a.invalid {
-			prompt = fitText("Text required", width-3) + ": "
+			prompt = "Text required"[:min(len("Text required"), width-3)] + ": "
 		}
 		if len(prompt) >= width-1 {
 			prompt = "> "
 		}
-		room := width - len(prompt)
-		left, offset := a.cursor, 0
-		for left > 0 && offset+cellWidth(a.draft[left-1]) < room {
-			left--
-			offset += cellWidth(a.draft[left])
-		}
+		draft, offset := editViewport(a.draft, a.cursor, width-len(prompt), &widths)
+		cursorX := len(prompt) + offset
 		screen.PutStr(0, footer, prompt)
-		screen.PutStr(len(prompt), footer, fitText(string(a.draft[left:]), room))
-		screen.ShowCursor(len(prompt)+offset, footer)
-	case confirming:
-		screen.PutStr(0, footer, "Delete? y/n")
+		screen.PutStr(len(prompt), footer, draft)
+		if suffix, _ := fitText(a.suggestion(), width-cursorX, &widths); suffix != "" {
+			screen.PutStrStyled(cursorX, footer, suffix, tcell.StyleDefault.Dim(true))
+		}
+		screen.ShowCursor(cursorX, footer)
 	default:
 		if a.saveError != "" {
 			screen.PutStr(0, footer, a.saveError)
+		} else if a.readOnly {
+			screen.PutStr(0, footer, "r Enable editing  q Quit")
 		} else if len(a.items) == 0 {
-			screen.PutStr(0, footer, "a Add  q Quit")
+			screen.PutStr(0, footer, "a Add  r Read-only  q Quit")
 		} else {
-			screen.PutStr(0, footer, "k/j Select  K/J Move  a Add  e/S Edit  d/D Delete  p/m Done/Open  q Quit")
+			screen.PutStr(0, footer, "k/j Select  K/J Move  a Add  e/S Edit  d/D Delete  p/m/x State  r Read-only  q Quit")
 		}
 	}
 }
 
-func wrapText(text string, width int) []string {
+func wrapText(text string, width int, widths *tcell.CellBuffer) []string {
 	var rows []string
 	line := ""
 	lineWidth := 0
 	for _, word := range strings.Fields(text) {
-		wordWidth := textWidth(word)
+		_, wordWidth := fitText(word, -1, widths)
 		if lineWidth > 0 {
 			if lineWidth+1+wordWidth <= width {
 				line += " " + word
@@ -574,56 +1129,46 @@ func wrapText(text string, width int) []string {
 			rows = append(rows, line)
 			line, lineWidth = "", 0
 		}
-		start := 0
-		for offset, value := range word {
-			cells := cellWidth(value)
-			if lineWidth+cells > width {
-				rows = append(rows, word[start:offset])
-				start, lineWidth = offset, 0
-			}
-			lineWidth += cells
+		for wordWidth > width {
+			var chunk string
+			var used int
+			chunk, used = fitText(word, width, widths)
+			rows = append(rows, chunk)
+			word, wordWidth = word[len(chunk):], wordWidth-used
 		}
-		line = word[start:]
+		line, lineWidth = word, wordWidth
 	}
 	return append(rows, line)
 }
 
-func fitText(text string, width int) string {
-	for offset, value := range text {
-		width -= cellWidth(value)
-		if width < 0 {
-			return text[:offset]
+// Measure and clip using the same grapheme widths tcell uses when drawing.
+// A negative limit only measures the text.
+func fitText(text string, limit int, widths *tcell.CellBuffer) (string, int) {
+	remaining, used := text, 0
+	for remaining != "" {
+		next, width := widths.Put(0, 0, remaining, tcell.StyleDefault)
+		if limit >= 0 && used+width > limit {
+			break
 		}
+		remaining, used = next, used+width
 	}
-	return text
+	return text[:len(text)-len(remaining)], used
 }
 
-func textWidth(text string) int {
-	width := 0
-	for _, value := range text {
-		width += cellWidth(value)
+func editViewport(draft []rune, cursor, room int, widths *tcell.CellBuffer) (string, int) {
+	text := string(draft)
+	remaining, offset := text, 0
+	bytesBeforeCursor := len(string(draft[:cursor]))
+	for len(text)-len(remaining) < bytesBeforeCursor {
+		var width int
+		remaining, width = widths.Put(0, 0, remaining, tcell.StyleDefault)
+		offset += width
 	}
-	return width
-}
-
-// Count terminal cells for common combining marks and wide characters.
-func cellWidth(value rune) int {
-	switch {
-	case unicode.Is(unicode.Mn, value), unicode.Is(unicode.Me, value), unicode.Is(unicode.Cf, value):
-		return 0
-	case value >= 0x1100 && value <= 0x115f,
-		value >= 0x2329 && value <= 0x232a,
-		value >= 0x2e80 && value <= 0xa4cf && value != 0x303f,
-		value >= 0xac00 && value <= 0xd7a3,
-		value >= 0xf900 && value <= 0xfaff,
-		value >= 0xfe10 && value <= 0xfe19,
-		value >= 0xfe30 && value <= 0xfe6f,
-		value >= 0xff01 && value <= 0xff60,
-		value >= 0xffe0 && value <= 0xffe6,
-		value >= 0x1f300 && value <= 0x1faff,
-		value >= 0x20000 && value <= 0x3fffd:
-		return 2
-	default:
-		return 1
+	for offset >= room {
+		var width int
+		text, width = widths.Put(0, 0, text, tcell.StyleDefault)
+		offset -= width
 	}
+	visible, _ := fitText(text, room, widths)
+	return visible, offset
 }

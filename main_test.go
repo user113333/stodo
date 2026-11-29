@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gdamore/tcell/v3"
 )
@@ -26,10 +29,10 @@ func TestSelectionAndCompletion(t *testing.T) {
 	a.handle('k')
 	for _, step := range []struct {
 		pressed key
-		done    bool
-	}{{'p', true}, {'m', false}, {'\r', true}, {' ', false}, {' ', true}} {
+		state   todoState
+	}{{'p', completed}, {'x', readyForArchive}, {'m', open}, {'\r', completed}, {' ', readyForArchive}, {' ', open}, {' ', completed}, {'x', readyForArchive}, {'p', completed}} {
 		a.handle(step.pressed)
-		if a.current != 0 || a.items[0].done != step.done {
+		if a.current != 0 || a.items[0].state != step.state {
 			t.Fatalf("key %v gave unexpected state: %+v", step.pressed, a)
 		}
 	}
@@ -49,7 +52,7 @@ func TestSelectionAndCompletion(t *testing.T) {
 }
 
 func TestEditControls(t *testing.T) {
-	a := app{items: []todo{{text: "first čaj  ", done: true}}}
+	a := app{items: []todo{{text: "first čaj  ", state: completed}}}
 	a.handle('S')
 	if len(a.draft) != 0 {
 		t.Fatalf("S should start a blank draft: %q", a.draft)
@@ -69,12 +72,12 @@ func TestEditControls(t *testing.T) {
 	a.handle(ctrlF)
 	a.handle(127)
 	a.handle('\r')
-	if got := a.items[0]; got != (todo{text: "first!", done: true}) {
+	if got := a.items[0]; got != (todo{text: "first!", state: completed}) {
 		t.Fatalf("unexpected edited item: %+v", got)
 	}
 }
 
-func TestArrowEventsAreIgnored(t *testing.T) {
+func TestUnboundArrowEventsAreIgnored(t *testing.T) {
 	a := app{items: []todo{{text: "first"}, {text: "second"}, {text: "third"}}, current: 1}
 	for _, key := range []tcell.Key{tcell.KeyUp, tcell.KeyDown, tcell.KeyLeft, tcell.KeyRight} {
 		a.handleEvent(tcell.NewEventKey(key, "", tcell.ModNone))
@@ -84,7 +87,7 @@ func TestArrowEventsAreIgnored(t *testing.T) {
 	}
 	a.handle('e')
 	a.handle(ctrlB)
-	for _, key := range []tcell.Key{tcell.KeyLeft, tcell.KeyRight} {
+	for _, key := range []tcell.Key{tcell.KeyUp, tcell.KeyDown} {
 		a.handleEvent(tcell.NewEventKey(key, "", tcell.ModNone))
 		if a.cursor != 5 {
 			t.Fatalf("arrow %v moved the edit cursor", key)
@@ -114,17 +117,38 @@ func renderedText(a *app) string {
 
 type textScreen struct {
 	tcell.Screen
-	text strings.Builder
+	text             strings.Builder
+	width, height    int
+	struck           []string
+	cursorX, cursorY int
+	ghost            string
+	ghostX, ghostY   int
 }
 
-func (s *textScreen) Size() (int, int) { return 200, 8 }
-func (s *textScreen) HideCursor()      {}
-func (s *textScreen) Clear()           { s.text.Reset() }
+func (s *textScreen) Size() (int, int) {
+	if s.width == 0 {
+		return 200, 8
+	}
+	return s.width, s.height
+}
+func (s *textScreen) HideCursor() {}
+func (s *textScreen) Clear() {
+	s.text.Reset()
+	s.struck = nil
+	s.ghost = ""
+}
+func (s *textScreen) ShowCursor(x, y int) { s.cursorX, s.cursorY = x, y }
 func (s *textScreen) PutStr(_, _ int, text string) {
 	s.text.WriteString(text)
 	s.text.WriteByte('\n')
 }
-func (s *textScreen) PutStrStyled(x, y int, text string, _ tcell.Style) {
+func (s *textScreen) PutStrStyled(x, y int, text string, style tcell.Style) {
+	if style.HasDim() {
+		s.ghost, s.ghostX, s.ghostY = text, x, y
+	}
+	if style.HasStrikeThrough() {
+		s.struck = append(s.struck, text)
+	}
 	s.PutStr(x, y, text)
 }
 
@@ -137,7 +161,7 @@ func TestTodoFiles(t *testing.T) {
 	if _, err := os.Stat(filename); !os.IsNotExist(err) {
 		t.Fatalf("load should leave the missing file alone: %v", err)
 	}
-	a := app{filename: filename, items: []todo{{text: "čaj"}, {text: strings.Repeat("a", 70000), done: true}}}
+	a := app{filename: filename, items: []todo{{text: "čaj"}, {text: strings.Repeat("a", 70000), state: completed}}}
 	if !strings.Contains(renderedText(&a), "list.todo") {
 		t.Fatal("file path missing from status bar")
 	}
@@ -149,24 +173,24 @@ func TestTodoFiles(t *testing.T) {
 		t.Fatalf("saved list did not round-trip: %v", err)
 	}
 	want := []byte("[+] replaced\n")
-	if err := saveTodos(filename, []todo{{text: "replaced", done: true}}); err != nil {
+	if err := saveTodos(filename, []todo{{text: "replaced", state: completed}}); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.ReadFile(filename); err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("existing file was not replaced: %q, %v", got, err)
 	}
-	if err := os.WriteFile(filename, []byte("[ ] first\r\n[+] second"), 0600); err != nil {
+	if err := os.WriteFile(filename, []byte("[ ] first\r\n[+] second\r\n[x] third"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	items, err = loadTodos(filename)
-	if err != nil || !slices.Equal(items, []todo{{text: "first"}, {text: "second", done: true}}) {
+	if err != nil || !slices.Equal(items, []todo{{text: "first"}, {text: "second", state: completed}, {text: "third", state: readyForArchive}}) {
 		t.Fatalf("could not read CRLF and an unterminated final line: %v, %v", items, err)
 	}
 }
 
 func TestRejectMalformedFiles(t *testing.T) {
 	filename := filepath.Join(t.TempDir(), "list.todo")
-	for _, contents := range []string{"hello", "[ ]  ", "[+] \x1b[2J", "[ ] \xff", "[ ] valid\n\n"} {
+	for _, contents := range []string{"hello", "[X] wrong marker", "[ ]  ", "[+] \x1b[2J", "[ ] \xff", "[ ] valid\n\n"} {
 		if err := os.WriteFile(filename, []byte(contents), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -188,4 +212,702 @@ func TestSaveFailureKeepsListOpen(t *testing.T) {
 	if !a.handle('q') {
 		t.Fatalf("save retry failed: %s", a.saveError)
 	}
+}
+
+func isolatedArchive(t *testing.T) string {
+	t.Helper()
+	config := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", config)
+	t.Setenv("APPDATA", config)
+	filename, err := archivePath()
+	if err != nil || filename != filepath.Join(config, "stodo", "archive.todo") {
+		t.Fatalf("unexpected archive path %q: %v", filename, err)
+	}
+	return filename
+}
+
+func openTestApp(t *testing.T, args ...string) app {
+	t.Helper()
+	opts, err := parseOptions(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ui, err := openApp(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ui
+}
+
+func checkFile(t *testing.T, filename, want string) {
+	t.Helper()
+	got, err := os.ReadFile(filename)
+	if err != nil || string(got) != want {
+		t.Fatalf("file %q = %q, %v; want %q", filename, got, err, want)
+	}
+}
+
+func TestArchiveTransfers(t *testing.T) {
+	archive := isolatedArchive(t)
+	first := filepath.Join(t.TempDir(), "first.todo")
+	second := filepath.Join(t.TempDir(), "second.todo")
+	firstTime := time.Date(2026, 11, 29, 13, 8, 1, 0, time.Local)
+	secondTime := firstTime.Add(time.Second)
+
+	a := openTestApp(t, first)
+	a.items = []todo{
+		{text: "open"}, {text: "first", state: readyForArchive},
+		{text: "done", state: completed}, {text: "last", state: readyForArchive},
+	}
+	if err := a.save(firstTime); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, first, "[ ] open\n[+] done\n")
+	initial := "[ ] 2026-11-29 13:08:01 last\n[ ] 2026-11-29 13:08:01 first\n"
+	checkFile(t, archive, initial)
+
+	b := openTestApp(t, second)
+	b.items = []todo{{text: "repeated", state: readyForArchive}, {text: "repeated", state: readyForArchive}}
+	if err := b.save(secondTime); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, second, "")
+	previous := strings.Repeat("[ ] 2026-11-29 13:08:02 repeated\n", 2) + initial
+	checkFile(t, archive, previous)
+
+	scratch := openTestApp(t)
+	scratch.items = []todo{{text: "temporary"}, {text: "temporary done", state: completed}, {text: "keep", state: readyForArchive}}
+	if err := scratch.save(secondTime); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, archive, "[ ] 2026-11-29 13:08:02 keep\n"+previous)
+}
+
+func TestArchiveRetryAfterActiveSaveFailure(t *testing.T) {
+	archive := isolatedArchive(t)
+	dir := filepath.Join(t.TempDir(), "active")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	filename := filepath.Join(dir, "list.todo")
+	const original = "[x] duplicate\n[ ] duplicate\n[+] retain\n"
+	if err := os.WriteFile(filename, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := openTestApp(t, filename)
+	a.current = 2
+	if err := os.Rename(dir, dir+"-away"); err != nil {
+		t.Fatal(err)
+	}
+
+	if a.handle('q') || !strings.Contains(a.saveError, "archive saved, but active file failed") || a.current != 1 {
+		t.Fatalf("expected a partial save and adjusted selection: %+v", a)
+	}
+	checkFile(t, filepath.Join(dir+"-away", "list.todo"), original)
+	saved, err := loadTodos(archive)
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("expected one archived item: %v, %v", saved, err)
+	}
+	a.handle('k')
+	a.handle('x')
+	a.handle('j')
+	a.handle('e')
+	a.handle('!')
+	a.handle('\r')
+	if err := os.Rename(dir+"-away", dir); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := archiveTimestamp(saved[0].text)
+	now := first.Add(time.Second)
+	if err := a.save(now); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, filename, "[+] retain!\n")
+	checkFile(t, archive, "[ ] "+now.Format(archiveTimeLayout)+" duplicate\n"+saved[0].marker()+saved[0].text+"\n")
+}
+
+func TestArchiveFailuresPreserveTasks(t *testing.T) {
+	for _, kind := range []string{"locked", "write blocked"} {
+		t.Run(kind, func(t *testing.T) {
+			archive := isolatedArchive(t)
+			dir := filepath.Dir(archive)
+			if kind == "write blocked" {
+				if err := os.WriteFile(dir, []byte("keep this file"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "locked" {
+					if err := os.Mkdir(archive+".lock", 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			filename := filepath.Join(t.TempDir(), "list.todo")
+			if err := os.WriteFile(filename, []byte("[x] keep\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			a := openTestApp(t, filename, "-n")
+			if a.handle('q') || !strings.Contains(a.saveError, "archive tasks") || len(a.items) != 1 {
+				t.Fatalf("expected archival failure without losing the task: %+v", a)
+			}
+			checkFile(t, filename, "[x] keep\n")
+			if kind == "write blocked" {
+				checkFile(t, dir, "keep this file")
+			}
+		})
+	}
+}
+
+func TestSaveWithoutMarkedItemsLeavesArchiveAlone(t *testing.T) {
+	archive := isolatedArchive(t)
+	if err := os.Mkdir(filepath.Dir(archive), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(archive, []byte("invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := openTestApp(t, filepath.Join(t.TempDir(), "list.todo"))
+	a.items = []todo{{text: "keep", state: completed}}
+	if !a.handle('q') {
+		t.Fatal(a.saveError)
+	}
+	checkFile(t, a.filename, "[+] keep\n")
+	checkFile(t, archive, "invalid\n")
+}
+
+func TestArchiveViewAndConcurrentEdit(t *testing.T) {
+	archive := isolatedArchive(t)
+	a := openTestApp(t, "--archive")
+	if !a.readOnly || !a.archiveView || len(a.items) != 0 || !strings.Contains(renderedText(&a), "ARCHIVE | READ ONLY") || !a.handle('q') {
+		t.Fatalf("unexpected empty archive: %+v", a)
+	}
+	if _, err := os.Stat(filepath.Dir(archive)); !os.IsNotExist(err) {
+		t.Fatalf("unchanged archive created a directory: %v", err)
+	}
+
+	a.handle('r')
+	a.handle('y')
+	a.handle('a')
+	before := time.Now().Truncate(time.Second)
+	a.handle('a')
+	a.handle('\r')
+	a.handle('x')
+	stamp, desc := archiveTimestamp(a.items[0].text)
+	if stamp.Before(before) || stamp.After(time.Now()) || desc != "a" {
+		t.Fatalf("manually added item needs the current timestamp: %q", a.items[0].text)
+	}
+	if !a.handle('q') {
+		t.Fatal(a.saveError)
+	}
+	checkFile(t, archive, "[x] "+a.items[0].text+"\n")
+	if err := os.WriteFile(archive, []byte("[x] 2026-11-29 13:08:00 a\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a = openTestApp(t, "--archive")
+	if !a.handle('q') {
+		t.Fatal(a.saveError)
+	}
+	checkFile(t, archive, "[x] 2026-11-29 13:08:00 a\r\n")
+
+	a.handle('r')
+	a.handle('y')
+	a.handle('p')
+	other := app{items: []todo{{text: "other", state: readyForArchive}}}
+	now := time.Date(2026, 11, 29, 13, 8, 1, 0, time.Local)
+	if err := other.save(now); err != nil {
+		t.Fatal(err)
+	}
+	if a.handle('q') || !strings.Contains(a.saveError, "archive changed on disk") {
+		t.Fatalf("stale editor should stay open: %+v", a)
+	}
+	checkFile(t, archive, "[ ] 2026-11-29 13:08:01 other\n[x] 2026-11-29 13:08:00 a\n")
+}
+
+func TestModeAndConfirmation(t *testing.T) {
+	isolatedArchive(t)
+	filename := filepath.Join(t.TempDir(), "list.todo")
+	a := openTestApp(t, filename)
+	if a.readOnly || openTestApp(t).readOnly {
+		t.Fatal("ordinary lists should start editable")
+	}
+	a.items = []todo{{text: "first"}, {text: "second"}}
+	a.handle('p')
+	a.handle('r')
+	if !a.readOnly || a.pending != noConfirmation {
+		t.Fatal("enabling read-only should be immediate")
+	}
+	a.handle('r')
+	if !a.readOnly || a.pending != confirmEditing {
+		t.Fatal("enabling editing must ask")
+	}
+	a.handle('q')
+	a.handle('n')
+	a.handle('r')
+	a.handle(keyEscape)
+	if !a.readOnly || a.pending != noConfirmation {
+		t.Fatal("canceling activation of editing should preserve read-only")
+	}
+	want := slices.Clone(a.items)
+	a.handle('j')
+	a.handle(keyPageDown)
+	for _, pressed := range []key{'a', 'e', 'S', 'K', 'J', 'D', 'd', 'p', 'm', 'x', ' ', '\r'} {
+		a.handle(pressed)
+	}
+	if !a.readOnly || a.mode != normal || a.pending != noConfirmation || a.current != 1 || a.page != 1 || !slices.Equal(a.items, want) {
+		t.Fatalf("read-only should allow navigation and paging only: %+v", a)
+	}
+	a.handle(keyInterrupt)
+	if a.pending != confirmExit {
+		t.Fatal("read-only should still confirm unsafe exit")
+	}
+	a.handle('n')
+	if !a.handle('q') {
+		t.Fatal(a.saveError)
+	}
+	checkFile(t, filename, "[+] first\n[ ] second\n")
+	a.handle('r')
+	a.handle('y')
+	if a.readOnly || a.pending != noConfirmation {
+		t.Fatal("confirming should enable editing")
+	}
+	a.handle('d')
+	a.handle('n')
+	a.handle('d')
+	a.handle(keyInterrupt)
+	if a.pending != confirmExit {
+		t.Fatal("unsafe exit should replace the deletion prompt")
+	}
+	a.handle('n')
+	if a.pending != noConfirmation || len(a.items) != 2 {
+		t.Fatal("canceling unsafe exit should leave the list intact")
+	}
+}
+
+func TestUnsafeExitPreservesDraftAndSkipsPersistence(t *testing.T) {
+	archive := isolatedArchive(t)
+	a := openTestApp(t, filepath.Join(t.TempDir(), "new.todo"))
+	a.items = []todo{{text: "original", state: readyForArchive}}
+	a.handle('e')
+	a.handle(ctrlB)
+	interrupt := tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl)
+	if a.handleEvent(interrupt) || a.pending != confirmExit {
+		t.Fatal("Ctrl+C should ask from edit mode")
+	}
+	a.handle('q')
+	a.handle(keyEscape)
+	if a.mode != editing || a.cursor != 7 || string(a.draft) != "original" {
+		t.Fatalf("cancel should preserve the draft and cursor: %+v", a)
+	}
+	if a.handleEvent(interrupt) || a.handleEvent(interrupt) || !a.handle('y') {
+		t.Fatal("unsafe exit should require confirmation even after repeated Ctrl+C")
+	}
+	for _, filename := range []string{archive, a.filename} {
+		if _, err := os.Stat(filename); !os.IsNotExist(err) {
+			t.Fatalf("unsafe exit wrote %q: %v", filename, err)
+		}
+	}
+	b := openTestApp(t)
+	if b.handleEvent(interrupt) || b.pending != confirmExit {
+		t.Fatal("even an unchanged temporary list should ask")
+	}
+}
+
+func TestInvalidCLICombinations(t *testing.T) {
+	for _, args := range [][]string{{"--archive", "list.todo"}, {"list.todo", "--archive"}, {"--help", "--archive"}, {"--unknown"}, {"-z"}, {"one.todo", "two.todo"}} {
+		if _, err := parseOptions(args); err == nil || !strings.Contains(err.Error(), usage) {
+			t.Fatalf("expected usage error for %v, got %v", args, err)
+		}
+	}
+}
+
+func TestArchiveStrikethrough(t *testing.T) {
+	a := app{items: []todo{{text: "untouched"}, {text: "completed", state: completed}, {text: "one two three", state: readyForArchive}}, current: 2}
+	screen := &textScreen{width: 12, height: 8}
+	a.render(screen)
+	if !slices.Equal(screen.struck, []string{"one two", "three"}) {
+		t.Fatalf("only archive text and all its wrapped lines should be struck: %v", screen.struck)
+	}
+	a.handle('m')
+	a.render(screen)
+	if len(screen.struck) != 0 {
+		t.Fatalf("reopening the item should remove strikethrough: %v", screen.struck)
+	}
+}
+
+func TestExpandedEditorKeys(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		start int
+		k     tcell.Key
+		mod   tcell.ModMask
+		pos   int
+		text  string
+	}{
+		{"left", 1, tcell.KeyLeft, 0, 0, "čaj  世界 end"},
+		{"right", 0, tcell.KeyRight, 0, 1, "čaj  世界 end"},
+		{"prev word", 5, tcell.KeyLeft, tcell.ModCtrl, 0, "čaj  世界 end"},
+		{"next word", 2, tcell.KeyRight, tcell.ModCtrl, 5, "čaj  世界 end"},
+		{"next word from spaces", 3, tcell.KeyRight, tcell.ModCtrl, 5, "čaj  世界 end"},
+		{"home", 5, tcell.KeyHome, 0, 0, "čaj  世界 end"},
+		{"ctrl+a", 5, tcell.KeyCtrlA, tcell.ModCtrl, 0, "čaj  世界 end"},
+		{"end", 5, tcell.KeyEnd, 0, 11, "čaj  世界 end"},
+		{"ctrl+e", 5, tcell.KeyCtrlE, tcell.ModCtrl, 11, "čaj  世界 end"},
+		{"backspace", 1, tcell.KeyBackspace, 0, 0, "aj  世界 end"},
+		{"delete", 5, tcell.KeyDelete, 0, 5, "čaj  界 end"},
+		{"ctrl+d", 5, tcell.KeyCtrlD, tcell.ModCtrl, 5, "čaj  界 end"},
+		{"ctrl+backspace", 5, tcell.KeyBackspace, tcell.ModCtrl, 0, "世界 end"},
+		{"ctrl+delete", 5, tcell.KeyDelete, tcell.ModCtrl, 5, "čaj  end"},
+		{"left at beginning", 0, tcell.KeyLeft, tcell.ModCtrl, 0, "čaj  世界 end"},
+		{"right at end", 11, tcell.KeyRight, tcell.ModCtrl, 11, "čaj  世界 end"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			a := app{mode: adding, draft: []rune("čaj  世界 end"), cursor: test.start}
+			a.handleEvent(tcell.NewEventKey(test.k, "", test.mod))
+			if a.cursor != test.pos || string(a.draft) != test.text {
+				t.Fatalf("cursor=%d, text=%q; want %d, %q", a.cursor, a.draft, test.pos, test.text)
+			}
+		})
+	}
+
+	a := app{mode: adding}
+	for _, pressed := range []key{keyWordLeft, keyWordRight, keyDelete, '\b', ctrlW, keyDeleteWordRight, keyHome, keyEnd} {
+		a.handle(pressed)
+	}
+	if a.cursor != 0 || len(a.draft) != 0 {
+		t.Fatalf("empty draft was modified: %+v", a)
+	}
+	a.draft, a.cursor = []rune("a世界e\u0301"), 5
+	screen := &textScreen{width: 9, height: 5}
+	a.render(screen)
+	if screen.cursorX != 8 || screen.cursorY != 4 || !strings.Contains(screen.text.String(), "界e\u0301") {
+		t.Fatalf("wrong Unicode viewport: cursor=%d,%d screen=%q", screen.cursorX, screen.cursorY, screen.text.String())
+	}
+}
+
+func seedArchive(t *testing.T, contents string) string {
+	t.Helper()
+	filename := isolatedArchive(t)
+	if err := os.Mkdir(filepath.Dir(filename), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filename, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return filename
+}
+
+func TestArchiveRecoversAndNormalizesOnSave(t *testing.T) {
+	const raw = "at the top\n" +
+		"[+] 2026-11-29 16:00:00 Future\n" +
+		"Buy coffee\n" +
+		"[?] 2026-19-29 14:00:00 Buy bread\n\n" +
+		"[x] 2026-11-29 13:00:00 Past\n" +
+		"[project] Čaj\n" +
+		"2026-11-29 11:20 fix the clock\n" +
+		"2026-11-28 midnight task\n" +
+		"at the bottom\n"
+	filename := seedArchive(t, raw)
+	a := openTestApp(t, "-a")
+	want := []todo{
+		{text: "2026-11-29 16:00:00 at the top"},
+		{text: "2026-11-29 16:00:00 Future", state: completed},
+		{text: "2026-11-29 15:00:00 Buy coffee"},
+		{text: "2026-11-29 14:00:00 Buy bread"},
+		{text: "2026-11-29 13:00:00 Past", state: readyForArchive},
+		{text: "2026-11-29 12:10:00 [project] Čaj"},
+		{text: "2026-11-29 11:20:00 fix the clock"},
+		{text: "2026-11-28 00:00:00 midnight task"},
+		{text: "2026-11-28 00:00:00 at the bottom"},
+	}
+	if !slices.Equal(a.items, want) {
+		t.Fatalf("recovered = %v; want %v", a.items, want)
+	}
+	if !a.handle('q') {
+		t.Fatal(a.saveError)
+	}
+	checkFile(t, filename, raw)
+	a.handle('r')
+	a.handle('y')
+	a.handle('p')
+	if !a.handle('q') {
+		t.Fatal(a.saveError)
+	}
+	want[0].state = completed
+	wantFile := ""
+	for _, item := range want {
+		wantFile += item.marker() + item.text + "\n"
+	}
+	checkFile(t, filename, wantFile)
+}
+
+func TestArchiveRecoveryFallsBackToModificationTime(t *testing.T) {
+	filename := seedArchive(t, "[A] keep the tag\n[?] Čaj\n[X] repair marker\n")
+	modified := time.Date(2026, 11, 27, 10, 15, 12, 0, time.Local)
+	if err := os.Chtimes(filename, modified, modified); err != nil {
+		t.Fatal(err)
+	}
+	a := openTestApp(t, "--archive")
+	want := []todo{
+		{text: "2026-11-27 10:15:12 [A] keep the tag"},
+		{text: "2026-11-27 10:15:12 Čaj"},
+		{text: "2026-11-27 10:15:12 repair marker"},
+	}
+	if !slices.Equal(a.items, want) || !slices.Equal(a.completions, []string{"[A] keep the tag", "Čaj", "repair marker"}) {
+		t.Fatalf("mtime and equal-time order were not preserved: %+v", a)
+	}
+}
+
+func TestArchiveSortingUsesTimestampsOnBothSavePaths(t *testing.T) {
+	const original = "[x] 2026-11-27 10:00:00 old\n[+] 2026-11-29 10:00:00 newest\n[ ] 2026-11-29 10:00:00 equal\n"
+	filename := seedArchive(t, original)
+	a := openTestApp(t, "-n", filename)
+	if !a.archiveView || !a.readOnly {
+		t.Fatalf("direct archive path should open the archive: %+v", a)
+	}
+	a.handle('r')
+	a.handle('y')
+	if !strings.Contains(renderedText(&a), "ARCHIVE | EDITABLE") {
+		t.Fatal("archive indicator disappeared after unlocking")
+	}
+	a.handle('a')
+	a.handleEvent(tcell.NewEventKey(tcell.KeyRune, "2026-11-26 09:00:00 manual", 0))
+	a.handle('\r')
+	for range 3 {
+		a.handle('k')
+	}
+	a.handle('e')
+	a.handle('!')
+	a.handle('\r')
+	if !a.handle('q') {
+		t.Fatal(a.saveError)
+	}
+	const sorted = "[+] 2026-11-29 10:00:00 newest\n[ ] 2026-11-29 10:00:00 equal\n[x] 2026-11-27 10:00:00 old!\n[ ] 2026-11-26 09:00:00 manual\n"
+	checkFile(t, filename, sorted)
+
+	b := openTestApp(t, "-n")
+	b.items = []todo{{text: "transferred", state: readyForArchive}}
+	middle := time.Date(2026, 11, 28, 10, 0, 0, 0, time.Local)
+	if err := b.save(middle); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, filename, strings.Replace(sorted, "[x] 2026-11-27", "[ ] 2026-11-28 10:00:00 transferred\n[x] 2026-11-27", 1))
+}
+
+func TestCLIFlagsAndArchiveAccess(t *testing.T) {
+	archive := isolatedArchive(t)
+	filename := filepath.Join(t.TempDir(), "list.todo")
+	for _, args := range [][]string{{"-r", "-n", filename}, {filename, "--read-only", "--no-completion"}, {"-a", "-r", "-n"}, {"--archive", "--read-only", "--no-completion"}} {
+		a := openTestApp(t, args...)
+		if !a.readOnly || len(a.completions) != 0 {
+			t.Fatalf("incorrect initial state for %v: %+v", args, a)
+		}
+		a.handle('r')
+		if !a.readOnly || a.pending != confirmEditing {
+			t.Fatalf("unlock needs confirmation for %v", args)
+		}
+		a.handle('y')
+		if a.readOnly {
+			t.Fatalf("could not unlock %v", args)
+		}
+	}
+	for _, args := range [][]string{nil, {"-a"}, {"--archive"}, {"-r"}, {"--read-only", filename}} {
+		a := openTestApp(t, args...)
+		if len(a.completions) != 0 || len(a.items) != 0 {
+			t.Fatalf("fresh startup was not empty: %+v", a)
+		}
+	}
+	if _, err := os.Stat(filepath.Dir(archive)); !os.IsNotExist(err) {
+		t.Fatalf("startup unexpectedly touched archive parent: %v", err)
+	}
+	if err := os.MkdirAll(archive, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{nil, {"-a", "-n"}, {archive, "--no-completion"}} {
+		opts, err := parseOptions(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openApp(opts); err == nil || !strings.Contains(err.Error(), "regular todo file") {
+			t.Fatalf("%v should report invalid archive destination, got %v", args, err)
+		}
+	}
+	openTestApp(t, "-n", filename)
+	openTestApp(t, "--no-completion")
+
+	for _, flag := range []string{"-h", "--help"} {
+		help, err := captureHelp(t, flag)
+		if err != nil || help != helpText || strings.Contains(help, "Tab") {
+			t.Fatalf("help accessed archive or printed unexpected text: %q, %v", help, err)
+		}
+	}
+}
+
+func captureHelp(t *testing.T, flag string) (string, error) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	original := os.Stdout
+	defer func() { os.Stdout = original }()
+	os.Stdout = writer
+	runErr := run([]string{flag})
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data), runErr
+}
+
+func TestArchivePathAlias(t *testing.T) {
+	filename := seedArchive(t, "")
+	t.Chdir(filepath.Dir(filename))
+	for _, path := range []string{filename, "archive.todo"} {
+		a := openTestApp(t, path, "-n")
+		if !a.archiveView || a.filename != filename {
+			t.Fatalf("did not recognize the archive from %q: %+v", path, a)
+		}
+	}
+	if err := os.Symlink(filename, "shortcut.todo"); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if a := openTestApp(t, "shortcut.todo", "-n"); !a.archiveView || a.filename != filename {
+		t.Fatalf("did not recognize archive symlink: %+v", a)
+	}
+}
+
+func TestCompletionSnapshotAndMatching(t *testing.T) {
+	const raw = "[x] 2026-11-29 12:00:00 Buy dog food\n" +
+		"[ ] 2026-11-30 14:00:00 Buy groceries\n" +
+		"[+] 2026-11-30 14:00:00 Buy coffee\n" +
+		"[+] 2026-12-01 12:00:00 Buy\n" +
+		"[x] 2026-11-28 11:00:00 ČA界  za čaj\n" +
+		"[ ] 2026-11-28 10:00:00 Kefir with fruit\n"
+	filename := seedArchive(t, raw)
+	a := openTestApp(t)
+	if err := os.WriteFile(filename, []byte("[ ] 2026-12-02 13:00:00 Buy more\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.handle('a')
+	for _, test := range []struct{ draft, want string }{
+		{"", ""}, {"Bu", ""}, {"ča", ""}, {"BUY", " groceries"}, {"buy", " groceries"},
+		{"Buy d", "og food"}, {"Buy coffee", ""}, {"buy grocerie", "s"}, {"Ča界", "  za čaj"},
+		{"ča界 ", " za čaj"}, {"kef", "ir with fruit"}, {"Unknown", ""},
+	} {
+		a.draft = []rune(test.draft)
+		a.cursor = len(a.draft)
+		if got := a.suggestion(); got != test.want {
+			t.Errorf("suggestion for %q = %q, want %q", test.draft, got, test.want)
+		}
+	}
+	for _, flag := range []string{"-n", "--no-completion"} {
+		b := openTestApp(t, flag)
+		b.handle('a')
+		typeText(&b, "Buy")
+		if b.suggestion() != "" {
+			t.Fatalf("%s did not disable completion", flag)
+		}
+	}
+}
+
+func typeText(a *app, text string) {
+	a.handleEvent(tcell.NewEventKey(tcell.KeyRune, text, 0))
+}
+
+func TestCompletionEditsAndGhostRendering(t *testing.T) {
+	a := app{completions: []string{"茶世界 orders for tomorrow", "Buy dog food", "Buy groceries"}}
+	a.handle('a')
+	typeText(&a, "茶世界")
+	screen := &textScreen{width: 14, height: 5}
+	a.render(screen)
+	if screen.ghost != " or" || screen.ghostX != screen.cursorX || screen.ghostY != screen.cursorY || string(a.draft) != "茶世界" {
+		t.Fatalf("ghost must be dimmed, clipped, and beside the cursor: %+v", screen)
+	}
+	a.handle(ctrlB)
+	a.render(screen)
+	if screen.ghost != "" {
+		t.Fatal("cursor away from end should hide completion")
+	}
+	a.handle(ctrlF)
+	a.handleEvent(tcell.NewEventKey(tcell.KeyTab, "", 0))
+	if a.mode != adding || len(a.items) != 0 || string(a.draft) != "茶世界 orders for tomorrow" || a.cursor != len(a.draft) {
+		t.Fatalf("Tab should append the full suffix and keep editing: %+v", a)
+	}
+	a.handle('\r')
+	a.handle('S')
+	typeText(&a, "buy g")
+	if a.suggestion() != "roceries" {
+		t.Fatal("blank-draft edit did not offer the matching completion")
+	}
+	a.handle('\b')
+	if a.suggestion() != "dog food" {
+		t.Fatal("backspace should update the completion")
+	}
+	a.handle(ctrlW)
+	if a.suggestion() != "" {
+		t.Fatal("word deletion should update the completion")
+	}
+	a.handle(keyEscape)
+	a.handle('a')
+	typeText(&a, "Buy")
+	a.handle('\r')
+	if a.items[1].text != "Buy" {
+		t.Fatal("Enter should submit the actual draft only")
+	}
+	a.handle('e')
+	if a.suggestion() != " dog food" {
+		t.Fatal("existing item should offer completion")
+	}
+	a.handle('\t')
+	if string(a.draft) != "Buy dog food" || a.suggestion() != "" {
+		t.Fatalf("Tab should recalculate, got %q and %q", a.draft, a.suggestion())
+	}
+	a.handle('\t')
+	a.handle(keyEscape)
+	if a.items[1].text != "Buy" {
+		t.Fatal("Esc should discard an accepted but unsubmitted suggestion")
+	}
+}
+
+func TestCompletionInArchiveEditor(t *testing.T) {
+	filename := seedArchive(t, "[x] 2026-11-29 14:14:00 Buy\n[+] 2026-11-29 14:00:00 Buy groceries\n")
+	a := openTestApp(t, "-a")
+	a.handle('r')
+	a.handle('y')
+	a.handle('e')
+	if a.suggestion() != " groceries" {
+		t.Fatalf("expected to match the description, got %q", a.suggestion())
+	}
+	a.handle(keyHome)
+	if a.suggestion() != "" {
+		t.Fatal("timestamp editing should not show a suggestion")
+	}
+	a.handle(keyEnd)
+	a.handle('\t')
+	a.handle('\r')
+	if a.items[0].text != "2026-11-29 14:14:00 Buy groceries" || a.items[0].state != readyForArchive {
+		t.Fatalf("Tab changed timestamp or state: %+v", a.items[0])
+	}
+	a.handle('S')
+	typeText(&a, "Bu")
+	if a.suggestion() != "" {
+		t.Fatal("short description should not offer a suggestion")
+	}
+	typeText(&a, "y")
+	a.handle('\t')
+	a.handle('\r')
+	if !a.handle('q') {
+		t.Fatal(a.saveError)
+	}
+	checkFile(t, filename, "[x] 2026-11-29 14:14:00 Buy groceries\n[+] 2026-11-29 14:00:00 Buy groceries\n")
 }

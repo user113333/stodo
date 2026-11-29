@@ -7,47 +7,34 @@
 - Prefer the Go standard library. If avoiding a third-party dependency would require substantial boilerplate, explain the tradeoff and ask the user before adding it.
 - Use `github.com/gdamore/tcell/v3` for terminal setup, restoration, keyboard events, resizing, and drawing.
 - Keep `README.md` short and user-facing. Document how to build and install `stodo` from source and how to use it.
-- Keep `stodo --help` in sync with the controls. Print usage, an example, and save behavior without requiring an interactive terminal.
+- Keep CLI help to usage and option descriptions. Help must work before accessing the archive or starting the terminal UI.
 
-## Files
+## Files and archive
 
-- `stodo` opens an empty temporary list. `stodo filename.todo` opens a file-backed list and displays its path in the status bar. More than one argument is a usage error.
-- Use UTF-8 with one item per line. Use `[ ] ` or `[+] ` followed by nonblank, printable text. Accept LF or CRLF on read and write LF. Reject malformed files with a useful startup error.
-- For a missing file, start with an empty list and create the file on `q`. With a file open, `q` writes the items in order before exiting. Write and close a temporary file in the destination directory before replacing the destination. Keep the list open and show the error if saving fails.
-- A temporary list is discarded on `q`. Ctrl+C exits without saving in either mode of operation.
+- Parse `-h`/`--help`, `-a`/`--archive`, `-r`/`--read-only`, and `-n`/`--no-completion`. Allow compatible options before or after at most one filename. Reject unknown options and archive selection with a positional filename.
+- Use UTF-8 with one item per line and typed states for `[ ]`, `[+]`, and `[x]`. Accept LF and CRLF and write LF. Keep ordinary-file validation strict.
+- Locate the archive with `os.UserConfigDir()` and `filepath.Join`. Recognize it by flag or file path, including relative paths and aliases of an existing archive. Start it read-only and keep an archive indicator before the filename. Missing archives start empty without creating any files.
+- Recover archive markers and recognizable timestamp parts without dropping nonblank task text. Interpolate missing times in file order between neighbors, reuse a lone neighbor, or fall back to the file modification time. Keep recovery in memory until an intentional save. Report archive access errors when opening an archive or loading completion data.
+- Transfer only `[x]` items from ordinary or temporary lists on `q`. Set transferred items to open and prefix the local time as `YYYY-MM-DD HH:MM:SS`. Save retained ordinary items in list order and discard retained temporary items. Save every state when editing the archive itself. Timestamp new archive entries as needed and preserve existing times when editing descriptions. Sort archive saves newest first with stable ties. Quitting an unchanged archive leaves it alone.
+- Keep temporary-file replacement and the archive lock. Reload and recover the current archive under the lock. Reject stale direct edits, and remove successfully transferred items from the session before saving the active file so retries skip those items. Preserve the archive and active-file crash and concurrency limitations in the README.
 
-## Display and selection
+## Display and controls
 
-- Render each item starting with `[ ] ` when open or `[+] ` when done.
-- Store each item's text as a single line. Word-wrap it to fit the terminal and align continuation lines with the item text. Break words that are wider than the available space.
-- Highlight the selected item. Scroll as needed to keep the selection visible. Page Up and Page Down reveal portions of a selected item that exceeds the screen height.
-- After deleting an item, select the next item if there is one, otherwise the previous item. Commands that require a selection do nothing when the list is empty.
+- Preserve selection highlighting, word wrapping and aligned continuation lines, scrolling, and resizing. Strike through only item text marked `[x]`, including wrapped lines.
+- Use `k`/`j` for selection, `K`/`J` for moving items, and Page Up/Page Down for paging through long selected items. After deleting, select the next item if present or the previous one. Commands requiring a selection do nothing on an empty list.
+- Use `a` to append, `e` to edit existing text, `S` to start a blank draft, `d` to confirm deletion, and `D` to delete immediately.
+- `m` marks open, `p` or Enter marks completed, and `x` marks ready for archive. Space cycles open → completed → ready for archive → open. Marking an item does not write to disk.
+- `r` enables read-only mode immediately and asks before enabling editing. A visible indicator marks read-only mode. Allow navigation, scrolling, and quitting while blocking edits, deletion, reordering, and state changes. Preserve earlier changes for `q`.
+- Use one confirmation mechanism. `y` confirms and `n` or Esc cancels. Ignore unrelated input. Ctrl+C always opens the unsafe-exit prompt, replacing any existing prompt. Canceling preserves the underlying mode and any edit draft and cursor. Confirmed unsafe exit performs no further writes.
 
-## Normal mode
+## Single-line editing
 
-| Key | Action |
-| --- | --- |
-| `k` / `j` | Select the previous / next item. |
-| `K` / `J` (Shift+K / Shift+J) | Move the selected item one position up / down and keep it selected. |
-| `e` | Edit the selected item with its current text prefilled. |
-| `S` | Edit the selected item from a blank draft. Keep the original until submission. |
-| `a` | Start editing a new item. Append and select it when submitted. |
-| `d` | Prompt before deleting the selected item. `y` confirms and `n` or `Esc` cancels. |
-| `D` | Delete the selected item immediately. |
-| `p` or Enter | Mark the selected item done. |
-| `m` | Mark the selected item open. |
-| Space | Toggle the selected item's completion. |
-| `q` | Quit, saving if a file is open. |
-
-## Edit mode
-
-- Accept single-line input. Use Ctrl+B and Ctrl+F to move left and right. Backspace deletes the preceding character. Ctrl+W deletes preceding whitespace and the preceding word up to the next word boundary.
-- `Enter` submits and returns to normal mode. Reject empty or whitespace-only text and stay in edit mode.
-- `Esc` discards the pending edit and returns to normal mode. Canceling a new item leaves the list unchanged.
-- Keep arrow keys unbound in both modes.
+- Move by character with Left/Right or Ctrl+B/Ctrl+F. Move by whitespace-delimited word with Ctrl+Left/Ctrl+Right. Home/Ctrl+A and End/Ctrl+E go to the beginning and end.
+- Backspace deletes backward and Delete/Ctrl+D deletes forward. Ctrl+W/Ctrl+Backspace delete the preceding word and Ctrl+Delete deletes the following word. Share Unicode-aware boundary logic with word navigation.
+- Enter applies the edit if nonblank. Esc discards the draft. Keep Up/Down unbound everywhere and Left/Right unbound in normal mode. Preserve Unicode cursor positioning and horizontal scrolling of the editor.
+- Complete from a startup snapshot of archive descriptions ordered newest first with stable ties. At the end of a draft, match a prefix of at least three Unicode characters case-insensitively. Skip exact matches and timestamps. Draw one clipped, dimmed suffix without moving the cursor. Tab inserts the full suffix and keeps editing. With `-n`, skip completion and avoid loading the archive at startup unless it is the open list.
 
 ## Verify before shipping
 
-- Verify the documented build and terminal behavior on Linux and Windows.
-- Run `go test ./...`. Cover navigation and reordering, editing, completion, and file loading, saving, and failure handling.
-- In a terminal, check empty-list behavior, wrapping, the keyboard controls, file status, quitting with and without a file, and terminal restoration on exit.
+- Run `gofmt`, `go test ./...`, `go vet ./...`, and `go build ./...`. Isolate archive tests from the user's configuration directory.
+- Verify Linux and Windows builds and exercise terminal behavior where a native runtime is available. Check the controls, wrapping, save and retry behavior, and terminal restoration on exit.
