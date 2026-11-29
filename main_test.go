@@ -51,6 +51,17 @@ func TestSelectionAndCompletion(t *testing.T) {
 	}
 }
 
+func TestAddInsertsBelowSelection(t *testing.T) {
+	a := app{items: []todo{{text: "first"}, {text: "selected"}, {text: "last"}}, current: 1}
+	a.handle('a')
+	typeText(&a, "new item")
+	a.handle('\r')
+	want := []todo{{text: "first"}, {text: "selected"}, {text: "new item"}, {text: "last"}}
+	if a.current != 2 || !slices.Equal(a.items, want) {
+		t.Fatalf("want new item selected below the previous selection, got index %d and items %v", a.current, a.items)
+	}
+}
+
 func TestEditControls(t *testing.T) {
 	a := app{items: []todo{{text: "first čaj  ", state: completed}}}
 	a.handle('S')
@@ -738,14 +749,18 @@ func TestCLIFlagsAndArchiveAccess(t *testing.T) {
 	openTestApp(t, "--no-completion")
 
 	for _, flag := range []string{"-h", "--help"} {
-		help, err := captureHelp(t, flag)
+		help, err := captureCLIOutput(t, flag)
 		if err != nil || help != helpText || strings.Contains(help, "Tab") {
 			t.Fatalf("help accessed archive or printed unexpected text: %q, %v", help, err)
 		}
 	}
+	output, err := captureCLIOutput(t, "--version")
+	if err != nil || output != "stodo "+version+"\n" {
+		t.Fatalf("--version accessed archive or printed unexpected text: %q, %v", output, err)
+	}
 }
 
-func captureHelp(t *testing.T, flag string) (string, error) {
+func captureCLIOutput(t *testing.T, flag string) (string, error) {
 	t.Helper()
 	reader, writer, err := os.Pipe()
 	if err != nil {

@@ -7,7 +7,12 @@
 - Prefer the Go standard library. If avoiding a third-party dependency would require substantial boilerplate, explain the tradeoff and ask the user before adding it.
 - Use `github.com/gdamore/tcell/v3` for terminal setup, restoration, keyboard events, resizing, and drawing.
 - Keep `README.md` short and user-facing. Document how to build and install `stodo` from source and how to use it.
-- Keep CLI help to usage and option descriptions. Help must work before accessing the archive or starting the terminal UI.
+- Keep CLI help to usage and option descriptions. Help and `--version` must work before accessing the archive or starting the terminal UI.
+
+## Releases
+
+- Use `MAJOR.MINOR.PATCH` for new releases. Increment the major version for breaking changes, the minor version for backward-compatible features, and the patch version for fixes. Earlier two-part tags imply a patch version of zero.
+- For a release, update the `version` constant in `main.go` and the README title. Use `Release STODO MAJOR.MINOR.PATCH` for the release commit and an annotated `vMAJOR.MINOR.PATCH` tag on that commit. Keep existing tags as published.
 
 ## Files and archive
 
@@ -22,7 +27,7 @@
 
 - Preserve selection highlighting, word wrapping and aligned continuation lines, scrolling, and resizing. Strike through only item text marked `[x]`, including wrapped lines.
 - Use `k`/`j` for selection, `K`/`J` for moving items, and Page Up/Page Down for paging through long selected items. After deleting, select the next item if present or the previous one. Commands requiring a selection do nothing on an empty list.
-- Use `a` to append, `e` to edit existing text, `S` to start a blank draft, `d` to confirm deletion, and `D` to delete immediately.
+- Use `a` to add an item below the selection and select the new item. Use `e` to edit existing text, `S` to start a blank draft, `d` to confirm deletion, and `D` to delete immediately.
 - `m` marks open, `p` or Enter marks completed, and `x` marks ready for archive. Space cycles open → completed → ready for archive → open. Marking an item does not write to disk.
 - `r` enables read-only mode immediately and asks before enabling editing. A visible indicator marks read-only mode. Allow navigation, scrolling, and quitting while blocking edits, deletion, reordering, and state changes. Preserve earlier changes for `q`.
 - Use one confirmation mechanism. `y` confirms and `n` or Esc cancels. Ignore unrelated input. Ctrl+C always opens the unsafe-exit prompt, replacing any existing prompt. Canceling preserves the underlying mode and any edit draft and cursor. Confirmed unsafe exit performs no further writes.

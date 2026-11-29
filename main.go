@@ -22,6 +22,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 )
 
+const version = "1.3.1"
 const usage = "Usage: stodo [options] [file]"
 
 const helpText = usage + `
@@ -31,6 +32,7 @@ Options:
   -a, --archive        Open the global archive
   -r, --read-only      Open in read-only mode
   -n, --no-completion  Disable text completion
+      --version        Show the installed version
 `
 
 const archiveTimeLayout = "2006-01-02 15:04:05"
@@ -500,6 +502,7 @@ func (a *app) save(now time.Time) error {
 type options struct {
 	filename     string
 	help         bool
+	version      bool
 	archive      bool
 	readOnly     bool
 	noCompletion bool
@@ -515,6 +518,8 @@ func parseOptions(args []string) (options, error) {
 				positional = true
 			case "-h", "--help":
 				opts.help = true
+			case "--version":
+				opts.version = true
 			case "-a", "--archive":
 				opts.archive = true
 			case "-r", "--read-only":
@@ -531,8 +536,10 @@ func parseOptions(args []string) (options, error) {
 		}
 		opts.filename = arg
 	}
-	if opts.help && (opts.archive || opts.readOnly || opts.noCompletion || opts.filename != "") {
-		return options{}, fmt.Errorf("help must be requested on its own\n%s", usage)
+	if opts.help || opts.version {
+		if (opts.help && opts.version) || opts.archive || opts.readOnly || opts.noCompletion || opts.filename != "" {
+			return options{}, fmt.Errorf("request --help or --version on its own\n%s", usage)
+		}
 	}
 	if opts.archive && opts.filename != "" {
 		return options{}, fmt.Errorf("cannot combine archive selection with a filename\n%s", usage)
@@ -590,6 +597,10 @@ func run(args []string) error {
 	}
 	if opts.help {
 		_, err := io.WriteString(os.Stdout, helpText)
+		return err
+	}
+	if opts.version {
+		_, err := fmt.Fprintln(os.Stdout, "stodo", version)
 		return err
 	}
 	ui, err := openApp(opts)
@@ -904,8 +915,8 @@ func (a *app) edit(pressed key) {
 			text = a.archiveDraft(text, time.Now())
 		}
 		if a.mode == adding {
-			a.items = append(a.items, todo{text: text})
-			a.current = len(a.items) - 1
+			a.current = min(a.current+1, len(a.items))
+			a.items = slices.Insert(a.items, a.current, todo{text: text})
 		} else {
 			a.items[a.current].text = text
 		}

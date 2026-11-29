@@ -1,4 +1,4 @@
-# STODO 1.3
+# STODO 1.3.1
 
 STODO is a keyboard-driven todo list for Linux and Windows terminals.
 
@@ -32,6 +32,7 @@ To run `stodo` from any directory, place `stodo.exe` in a directory on your `PAT
 | `-a`, `--archive` | Open the global archive |
 | `-r`, `--read-only` | Start in read-only mode |
 | `-n`, `--no-completion` | Disable text completion |
+| `--version` | Show the installed version |
 
 Use `stodo` for a temporary list, `stodo errands.todo` for a file-backed list, or `stodo -a` for the archive. Combine compatible flags before or after the filename, as in `stodo -r errands.todo --no-completion`. Use a filename or select the archive with `-a`. To use a name that starts with a dash, put `--` before it.
 
@@ -54,7 +55,7 @@ In the editor, type at least three characters of a task description with the cur
 | `k` / `j` | Select the previous / next item |
 | `K` / `J` | Move the selected item up / down |
 | Page Up / Page Down | Scroll through a long selected item |
-| `a` | Add an item |
+| `a` | Add an item below the selection |
 | `e` / `S` | Edit existing text / start with a blank draft |
 | `d` / `D` | Delete with confirmation / delete immediately |
 | `m` / `p` or Enter / `x` | Mark open / completed / ready for archive |
