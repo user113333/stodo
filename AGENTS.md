@@ -6,13 +6,13 @@
 - Support Linux and Windows.
 - Prefer the Go standard library. If avoiding a third-party dependency would require substantial boilerplate, explain the tradeoff and ask the user before adding it.
 - Use `github.com/gdamore/tcell/v3` for terminal setup, restoration, keyboard events, resizing, and drawing.
-- Keep `README.md` short and user-facing. Document how to build and install `stodo` from source and how to use it.
+- Keep `README.md` small and user-facing. Include a brief description and usage, `go build .`, `go install .`, `stodo --help`, and a Versions subsection. Use short bullets and keep detailed reference material in `AGENTS.md`.
 - Keep CLI help to usage and option descriptions. Help and `--version` must work before accessing the archive or starting the terminal UI.
 
 ## Releases
 
 - Use `MAJOR.MINOR.PATCH` for new releases. Increment the major version for breaking changes, the minor version for backward-compatible features, and the patch version for fixes. Earlier two-part tags imply a patch version of zero.
-- For a release, update the `version` constant in `main.go` and the README title. Use `Release STODO MAJOR.MINOR.PATCH` for the release commit and an annotated `vMAJOR.MINOR.PATCH` tag on that commit. Keep existing tags as published.
+- For each release, update the `version` constant in `main.go` and the README title, and add one short bullet describing what changed to the top of the README Versions subsection. Keep existing version notes and published tags. Use `Release STODO MAJOR.MINOR.PATCH` for the release commit and an annotated `vMAJOR.MINOR.PATCH` tag on that commit.
 
 ## Files and archive
 
