@@ -1,10 +1,11 @@
-# STODO 1.3.1
+# STODO 1.4.0
 
 STODO is a keyboard-driven todo list for Linux and Windows terminals.
 
 - Run `stodo` for a temporary list, `stodo tasks.todo` for a saved list, or `stodo -a` for the archive. Use `r` and confirm to unlock a read-only list.
 - Use `j`/`k` to select, `a` to add below, `e` to edit, and `d` to delete. In the editor, Tab accepts a suggestion and Enter applies the draft.
-- Use `m` for open, `p` for completed, and `x` for archive. Press `q` to save and quit. It transfers marked items to the archive and discards the rest of a temporary list. Ctrl+C asks before quitting without saving.
+- Press `c` for category shortcuts, then `n` for Normal, `d` for Done, `a` for Archived, `p` for In progress, `r` for Recurring, or `i` for Important. Esc cancels.
+- Press `q` to save and quit. It transfers `[x]` items to the archive and discards the rest of a temporary list. Ctrl+C asks before quitting without saving.
 - Archive and active-file saves are separate. An interruption can leave copies in both. The last save to a shared active file wins.
 
 ## Build and install
@@ -24,6 +25,7 @@ stodo --help
 
 ## Versions
 
+- **1.4.0** — Add colored categories and `c` shortcuts. Promoting an item to Recurring moves it into the leading recurring group.
 - **1.3.1** — Insert new items below the selection and report the installed version with `--version`.
 - **1.3** — Add archive-based completion, CLI flags, and archive recovery and sorting. Confirm before unlocking read-only mode.
 - **1.2** — Add the global archive, three task states, read-only mode, and word editing. Included in the 1.3 release.

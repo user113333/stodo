@@ -22,7 +22,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 )
 
-const version = "1.3.1"
+const version = "1.4.0"
 const usage = "Usage: stodo [options] [file]"
 
 const helpText = usage + `
@@ -50,6 +50,7 @@ const (
 	keyWordRight
 	keyDeleteWordRight
 	keyInterrupt
+	keyUnbound
 )
 
 const (
@@ -81,19 +82,54 @@ var confirmationMessages = [...]string{
 	confirmExit:    "Exit without saving? Unsaved changes will be lost. (y/n)",
 }
 
-type todoState int
+type category int
 
 const (
-	open todoState = iota
-	completed
-	readyForArchive
+	categoryNormal category = iota
+	categoryDone
+	categoryArchived
+	categoryInProgress
+	categoryRecurring
+	categoryImportant
 )
 
-var markers = [...]string{"[ ] ", "[+] ", "[x] "}
+type categoryDefinition struct {
+	marker    string
+	name      string
+	shortcut  key
+	textStyle tcell.Style
+}
+
+var categories = [...]categoryDefinition{
+	categoryNormal:     {"[ ] ", "Normal", 'n', tcell.StyleDefault},
+	categoryDone:       {"[+] ", "Done", 'd', tcell.StyleDefault.Foreground(tcell.NewHexColor(0x81B29A))},
+	categoryArchived:   {"[x] ", "Archived", 'a', tcell.StyleDefault.StrikeThrough(true)},
+	categoryInProgress: {"[/] ", "In progress", 'p', tcell.StyleDefault.Foreground(tcell.NewHexColor(0x85A9D8))},
+	categoryRecurring:  {"[~] ", "Recurring", 'r', tcell.StyleDefault.Foreground(tcell.NewHexColor(0xDCC477))},
+	categoryImportant:  {"[!] ", "Important", 'i', tcell.StyleDefault.Foreground(tcell.NewHexColor(0xD98282))},
+}
+
+type sequenceCommand struct {
+	key         key
+	description string
+	run         func(*app)
+}
+
+var commandSequences = map[key][]sequenceCommand{'c': categoryCommands()}
+
+func categoryCommands() []sequenceCommand {
+	commands := make([]sequenceCommand, 0, len(categories))
+	for index, entry := range categories {
+		commands = append(commands, sequenceCommand{entry.shortcut, entry.name, func(a *app) {
+			a.changeCategory(category(index))
+		}})
+	}
+	return commands
+}
 
 type todo struct {
-	text  string
-	state todoState
+	text     string
+	category category
 }
 
 type app struct {
@@ -102,6 +138,7 @@ type app struct {
 	completions     []string
 	readOnly        bool
 	pending         confirmation
+	commandPrefix   key
 	filename        string
 	saveError       string
 	items           []todo
@@ -123,7 +160,12 @@ func main() {
 }
 
 func (item todo) marker() string {
-	return markers[item.state]
+	return categories[item.category].marker
+}
+
+func categoryForMarker(marker string) (category, bool) {
+	index := slices.IndexFunc(categories[:], func(entry categoryDefinition) bool { return entry.marker == marker })
+	return category(index), index >= 0
 }
 
 func readTodoFile(filename string) ([]byte, time.Time, error) {
@@ -164,15 +206,15 @@ func loadTodos(filename string) ([]todo, error) {
 	for i, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		marker := line[:min(len(line), 4)]
-		state := slices.Index(markers[:], marker)
-		if state < 0 {
-			return nil, fmt.Errorf("line %d must start with [ ], [+], or [x] followed by a space", i+1)
+		itemCategory, ok := categoryForMarker(marker)
+		if !ok {
+			return nil, fmt.Errorf("line %d must start with a valid category marker followed by a space", i+1)
 		}
 		text := line[4:]
 		if strings.TrimSpace(text) == "" || strings.IndexFunc(text, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
 			return nil, fmt.Errorf("line %d must contain printable todo text", i+1)
 		}
-		items = append(items, todo{text: text, state: todoState(state)})
+		items = append(items, todo{text: text, category: itemCategory})
 	}
 	return items, nil
 }
@@ -261,10 +303,10 @@ func loadArchive(filename string) (archiveFile, error) {
 			if end < len(line) && line[end] == ']' {
 				rest := line[end+1:]
 				text := strings.TrimLeftFunc(rest, unicode.IsSpace)
-				state := slices.Index(markers[:], line[:end+1]+" ")
+				itemCategory, recognized := categoryForMarker(line[:end+1] + " ")
 				switch {
-				case state >= 0:
-					item.state = todoState(state)
+				case recognized:
+					item.category = itemCategory
 					if text != "" {
 						item.text = text
 					}
@@ -456,9 +498,9 @@ func (a *app) save(now time.Time) error {
 
 	var batch []todo
 	for i := len(a.items) - 1; i >= 0; i-- {
-		if item := a.items[i]; item.state == readyForArchive {
+		if item := a.items[i]; item.category == categoryArchived {
 			item.text = now.Local().Format(archiveTimeLayout) + " " + item.text
-			item.state = open
+			item.category = categoryNormal
 			batch = append(batch, item)
 		}
 	}
@@ -481,11 +523,11 @@ func (a *app) save(now time.Time) error {
 		// saving the active file so retries can only transfer new batches.
 		next := 0
 		for _, item := range a.items[:a.current] {
-			if item.state != readyForArchive {
+			if item.category != categoryArchived {
 				next++
 			}
 		}
-		a.items = slices.DeleteFunc(a.items, func(item todo) bool { return item.state == readyForArchive })
+		a.items = slices.DeleteFunc(a.items, func(item todo) bool { return item.category == categoryArchived })
 		a.current = max(0, min(next, len(a.items)-1))
 	}
 	if a.filename != "" {
@@ -678,15 +720,18 @@ func (a *app) handleEvent(event tcell.Event) bool {
 	switch event := event.(type) {
 	case *tcell.EventPaste:
 		a.pasting = event.Start()
+		if a.pasting {
+			a.commandPrefix = 0
+		}
 	case *tcell.EventKey:
 		mod := event.Modifiers()
 		if !a.pasting && mod&(tcell.ModAlt|tcell.ModMeta|tcell.ModHyper) != 0 {
-			return false
+			return a.handle(keyUnbound)
 		}
 		switch event.Key() {
 		case tcell.KeyRune:
 			if !a.pasting && event.Modifiers()&tcell.ModCtrl != 0 {
-				return false
+				return a.handle(keyUnbound)
 			}
 			for _, r := range event.Str() {
 				if a.handle(key(r)) {
@@ -739,6 +784,8 @@ func (a *app) handleEvent(event tcell.Event) bool {
 			return a.handle(ctrlF)
 		case tcell.KeyCtrlW:
 			return a.handle(ctrlW)
+		default:
+			return a.handle(keyUnbound)
 		}
 	}
 	return false
@@ -747,6 +794,7 @@ func (a *app) handleEvent(event tcell.Event) bool {
 func (a *app) handle(pressed key) bool {
 	if pressed == keyInterrupt {
 		// Replace any existing prompt, leaving the underlying mode intact.
+		a.commandPrefix = 0
 		a.pending = confirmExit
 		return false
 	}
@@ -763,6 +811,17 @@ func (a *app) handle(pressed key) bool {
 	}
 	if a.pending != noConfirmation {
 		return a.handleConfirmation(pressed)
+	}
+	if a.commandPrefix != 0 {
+		commands := commandSequences[a.commandPrefix]
+		a.commandPrefix = 0
+		for _, command := range commands {
+			if command.key == pressed {
+				command.run(a)
+				break
+			}
+		}
+		return false
 	}
 
 	switch a.mode {
@@ -845,15 +904,31 @@ func (a *app) handleSelected(pressed key) {
 		a.pending = confirmDelete
 	case 'D':
 		a.remove()
-	case 'p', '\r':
-		a.items[a.current].state = completed
-	case 'm':
-		a.items[a.current].state = open
-	case 'x':
-		a.items[a.current].state = readyForArchive
-	case ' ':
-		a.items[a.current].state = (a.items[a.current].state + 1) % todoState(len(markers))
+	default:
+		if _, ok := commandSequences[pressed]; ok {
+			a.commandPrefix = pressed
+		}
 	}
+}
+
+func (a *app) changeCategory(next category) {
+	item := &a.items[a.current]
+	if item.category == next {
+		return
+	}
+	item.category = next
+	if next != categoryRecurring {
+		return
+	}
+
+	// Stop before the selected item or the first gap in the recurring group.
+	target := 0
+	for target < a.current && a.items[target].category == categoryRecurring {
+		target++
+	}
+	moved := *item
+	copy(a.items[target+1:a.current+1], a.items[target:a.current])
+	a.items[target], a.current = moved, target
 }
 
 func (a *app) moveSelected(direction int) {
@@ -1036,11 +1111,23 @@ func (a *app) render(screen tcell.Screen) {
 
 	var widths tcell.CellBuffer
 	widths.Resize(2, 1)
-	var promptLines []string
+	var prompt, cancel string
 	if a.pending != noConfirmation {
-		promptLines = wrapText(confirmationMessages[a.pending], width, &widths)
+		prompt, cancel = confirmationMessages[a.pending], "(y/n)"
+	} else if a.commandPrefix != 0 {
+		var hint strings.Builder
+		fmt.Fprintf(&hint, "%c:", a.commandPrefix)
+		for _, command := range commandSequences[a.commandPrefix] {
+			fmt.Fprintf(&hint, "  [%c] %s", command.key, command.description)
+		}
+		cancel = "[Esc] Cancel"
+		prompt = hint.String() + "  " + cancel
+	}
+	var promptLines []string
+	if prompt != "" {
+		promptLines = wrapText(prompt, width, &widths)
 		if len(promptLines) > height-footerRows {
-			promptLines = append(promptLines[:height-footerRows], "(y/n)")
+			promptLines = append(promptLines[:height-footerRows], cancel)
 		}
 		footerRows += len(promptLines) - 1
 	}
@@ -1048,7 +1135,7 @@ func (a *app) render(screen tcell.Screen) {
 	type listRow struct {
 		marker string
 		text   string
-		strike bool
+		style  tcell.Style
 	}
 	var rows []listRow
 	var start, end int
@@ -1058,7 +1145,7 @@ func (a *app) render(screen tcell.Screen) {
 			start = len(rows)
 		}
 		for _, line := range wrapText(item.text, width-4, &widths) {
-			rows = append(rows, listRow{marker, line, item.state == readyForArchive})
+			rows = append(rows, listRow{marker, line, categories[item.category].textStyle})
 			marker = "    "
 		}
 		if i == a.current {
@@ -1076,10 +1163,10 @@ func (a *app) render(screen tcell.Screen) {
 	}
 	a.page = 0
 	for index := a.top; index < min(a.top+visible, len(rows)); index++ {
-		style := tcell.StyleDefault.Reverse(index >= start && index < end)
+		selected := index >= start && index < end
 		row := rows[index]
-		screen.PutStrStyled(0, index-a.top, row.marker, style)
-		screen.PutStrStyled(4, index-a.top, row.text, style.StrikeThrough(row.strike))
+		screen.PutStrStyled(0, index-a.top, row.marker, tcell.StyleDefault.Reverse(selected))
+		screen.PutStrStyled(4, index-a.top, row.text, row.style.Reverse(selected))
 	}
 
 	if status != "" {
@@ -1120,7 +1207,7 @@ func (a *app) render(screen tcell.Screen) {
 		} else if len(a.items) == 0 {
 			screen.PutStr(0, footer, "a Add  r Read-only  q Quit")
 		} else {
-			screen.PutStr(0, footer, "k/j Select  K/J Move  a Add  e/S Edit  d/D Delete  p/m/x State  r Read-only  q Quit")
+			screen.PutStr(0, footer, "k/j Select  K/J Move  a Add  e/S Edit  d/D Delete  c Category  r Read-only  q Quit")
 		}
 	}
 }

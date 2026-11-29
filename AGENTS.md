@@ -17,20 +17,32 @@
 ## Files and archive
 
 - Parse `-h`/`--help`, `-a`/`--archive`, `-r`/`--read-only`, and `-n`/`--no-completion`. Allow compatible options before or after at most one filename. Reject unknown options and archive selection with a positional filename.
-- Use UTF-8 with one item per line and typed states for `[ ]`, `[+]`, and `[x]`. Accept LF and CRLF and write LF. Keep ordinary-file validation strict.
+- Use UTF-8 with one item per line and exactly one typed category per item. Accept all six markers in ordinary files and the archive. Preserve compatibility with `[ ]`, `[+]`, and `[x]` files. Accept LF and CRLF and write LF. Keep ordinary-file validation strict.
 - Locate the archive with `os.UserConfigDir()` and `filepath.Join`. Recognize it by flag or file path, including relative paths and aliases of an existing archive. Start it read-only and keep an archive indicator before the filename. Missing archives start empty without creating any files.
 - Recover archive markers and recognizable timestamp parts without dropping nonblank task text. Interpolate missing times in file order between neighbors, reuse a lone neighbor, or fall back to the file modification time. Keep recovery in memory until an intentional save. Report archive access errors when opening an archive or loading completion data.
-- Transfer only `[x]` items from ordinary or temporary lists on `q`. Set transferred items to open and prefix the local time as `YYYY-MM-DD HH:MM:SS`. Save retained ordinary items in list order and discard retained temporary items. Save every state when editing the archive itself. Timestamp new archive entries as needed and preserve existing times when editing descriptions. Sort archive saves newest first with stable ties. Quitting an unchanged archive leaves it alone.
+- Transfer only `[x]` items from ordinary or temporary lists on `q`. Set transferred items to Normal and prefix the local time as `YYYY-MM-DD HH:MM:SS`. Save retained ordinary items in list order and discard retained temporary items. Preserve every category when editing the archive itself. Timestamp new archive entries as needed and preserve existing times when editing descriptions. Sort archive saves newest first with stable ties. Quitting an unchanged archive leaves it alone.
 - Keep temporary-file replacement and the archive lock. Reload and recover the current archive under the lock. Reject stale direct edits, and remove successfully transferred items from the session before saving the active file so retries skip those items. Preserve the archive and active-file crash and concurrency limitations in the README.
 
 ## Display and controls
 
-- Preserve selection highlighting, word wrapping and aligned continuation lines, scrolling, and resizing. Strike through only item text marked `[x]`, including wrapped lines.
+- Preserve selection highlighting, word wrapping and aligned continuation lines, scrolling, and resizing. Apply the category color or strikethrough to item text, including wrapped lines. Draw markers in the default color.
 - Use `k`/`j` for selection, `K`/`J` for moving items, and Page Up/Page Down for paging through long selected items. After deleting, select the next item if present or the previous one. Commands requiring a selection do nothing on an empty list.
 - Use `a` to add an item below the selection and select the new item. Use `e` to edit existing text, `S` to start a blank draft, `d` to confirm deletion, and `D` to delete immediately.
-- `m` marks open, `p` or Enter marks completed, and `x` marks ready for archive. Space cycles open → completed → ready for archive → open. Marking an item does not write to disk.
-- `r` enables read-only mode immediately and asks before enabling editing. A visible indicator marks read-only mode. Allow navigation, scrolling, and quitting while blocking edits, deletion, reordering, and state changes. Preserve earlier changes for `q`.
+- `c` shows the category choices in the status line and waits for a second key. A valid key changes the category and returns to normal input. Esc or an invalid key cancels the sequence and consumes that key. Use the shared command sequence dispatcher for two-key commands. Leave `m`, `p`, Enter, `x`, and Space unbound in normal mode.
+- `cr` moves a newly Recurring item immediately below the contiguous Recurring items at the top and keeps it selected. Preserve the other items' order. Repeat `cr` or change to any other category to leave the item in place. `K`/`J` can move Recurring items freely.
+- `r` enables read-only mode immediately and asks before enabling editing. A visible indicator marks read-only mode. Allow navigation, scrolling, and quitting while blocking edits, deletion, reordering, and category changes. Preserve earlier changes for `q`.
 - Use one confirmation mechanism. `y` confirms and `n` or Esc cancels. Ignore unrelated input. Ctrl+C always opens the unsafe-exit prompt, replacing any existing prompt. Canceling preserves the underlying mode and any edit draft and cursor. Confirmed unsafe exit performs no further writes.
+
+Keep category markers, styles, names, and shortcuts in one definition table.
+
+| Command | Marker | Category | Text style |
+| --- | --- | --- | --- |
+| `cn` | `[ ]` | Normal | Default |
+| `cd` | `[+]` | Done | `#81B29A` |
+| `ca` | `[x]` | Archived | Default with strikethrough |
+| `cp` | `[/]` | In progress | `#85A9D8` |
+| `cr` | `[~]` | Recurring | `#DCC477` |
+| `ci` | `[!]` | Important | `#D98282` |
 
 ## Single-line editing
 

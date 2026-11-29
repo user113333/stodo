@@ -14,7 +14,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 )
 
-func TestSelectionAndCompletion(t *testing.T) {
+func TestSelectionAndDeletion(t *testing.T) {
 	a := app{items: []todo{{text: "first"}, {text: "second"}, {text: "third"}}}
 	a.handle('K')
 	a.handle('j')
@@ -27,15 +27,6 @@ func TestSelectionAndCompletion(t *testing.T) {
 		t.Fatalf("J should move the selected item down: %+v", a)
 	}
 	a.handle('k')
-	for _, step := range []struct {
-		pressed key
-		state   todoState
-	}{{'p', completed}, {'x', readyForArchive}, {'m', open}, {'\r', completed}, {' ', readyForArchive}, {' ', open}, {' ', completed}, {'x', readyForArchive}, {'p', completed}} {
-		a.handle(step.pressed)
-		if a.current != 0 || a.items[0].state != step.state {
-			t.Fatalf("key %v gave unexpected state: %+v", step.pressed, a)
-		}
-	}
 	a.handle('d')
 	a.handle(keyEscape)
 	a.handle('d')
@@ -62,8 +53,99 @@ func TestAddInsertsBelowSelection(t *testing.T) {
 	}
 }
 
+func TestCategoryCommands(t *testing.T) {
+	a := app{items: []todo{{text: "task"}}}
+	a.handle('c')
+	menu := renderedText(&a)
+	for _, hint := range []string{"[n] Normal", "[d] Done", "[a] Archived", "[p] In progress", "[r] Recurring", "[i] Important", "[Esc] Cancel"} {
+		if !strings.Contains(menu, hint) {
+			t.Errorf("category menu is missing %q: %q", hint, menu)
+		}
+	}
+	a.handle(keyEscape)
+	for _, test := range []struct {
+		command string
+		want    category
+	}{
+		{"cd", categoryDone}, {"ca", categoryArchived}, {"cp", categoryInProgress},
+		{"cr", categoryRecurring}, {"ci", categoryImportant}, {"cn", categoryNormal},
+	} {
+		typeText(&a, test.command)
+		if a.items[0].category != test.want || a.commandPrefix != 0 || a.mode != normal {
+			t.Errorf("%s did not change category and finish the sequence: %+v", test.command, a)
+		}
+	}
+	for _, pressed := range []key{'m', 'p', '\r', 'x', ' '} {
+		a.handle(pressed)
+	}
+	if a.items[0].category != categoryNormal {
+		t.Fatal("old category shortcuts should be unbound")
+	}
+	for _, pressed := range []key{keyEscape, 'q', 'e', 'c', 'z'} {
+		a.handle('c')
+		if a.handle(pressed) || a.commandPrefix != 0 || a.mode != normal || a.items[0].category != categoryNormal {
+			t.Fatalf("key %v should cancel the sequence without an action: %+v", pressed, a)
+		}
+	}
+	a.handle('c')
+	a.handleEvent(tcell.NewEventKey(tcell.KeyF1, "", tcell.ModNone))
+	if a.commandPrefix != 0 {
+		t.Fatal("an unbound terminal key should cancel the sequence")
+	}
+	a.handle('c')
+	a.handle(keyInterrupt)
+	if a.commandPrefix != 0 || a.pending != confirmExit {
+		t.Fatal("Ctrl+C should dismiss the sequence and open the exit prompt")
+	}
+	a.handle('n')
+	a.handle('r')
+	typeText(&a, "ci")
+	if a.commandPrefix != 0 || a.items[0].category != categoryNormal {
+		t.Fatal("read-only lists should block category commands")
+	}
+}
+
+func TestRecurringPromotion(t *testing.T) {
+	a := app{items: []todo{
+		{text: "head", category: categoryRecurring},
+		{text: "gap"},
+		{text: "scattered", category: categoryRecurring},
+		{text: "promoted", category: categoryImportant},
+		{text: "tail"},
+	}, current: 3}
+	typeText(&a, "cr")
+	want := []todo{
+		{text: "head", category: categoryRecurring},
+		{text: "promoted", category: categoryRecurring},
+		{text: "gap"},
+		{text: "scattered", category: categoryRecurring},
+		{text: "tail"},
+	}
+	if a.current != 1 || !slices.Equal(a.items, want) {
+		t.Fatalf("promotion should follow the leading recurring group: %+v", a)
+	}
+	a.handle('J')
+	want[1], want[2] = want[2], want[1]
+	typeText(&a, "cr")
+	if a.current != 2 || !slices.Equal(a.items, want) {
+		t.Fatalf("manual moves should work and cr should leave recurring items alone: %+v", a)
+	}
+	a.handle('K')
+	want[1], want[2] = want[2], want[1]
+	typeText(&a, "ci")
+	want[1].category = categoryImportant
+	if a.current != 1 || !slices.Equal(a.items, want) {
+		t.Fatalf("another category should keep the item in place: %+v", a)
+	}
+	b := app{items: []todo{{text: "first"}, {text: "scattered", category: categoryRecurring}, {text: "promoted"}}, current: 2}
+	typeText(&b, "cr")
+	if b.current != 0 || b.items[0].text != "promoted" || b.items[1].text != "first" || b.items[2].text != "scattered" {
+		t.Fatalf("promotion with no leading recurring group should go first: %+v", b)
+	}
+}
+
 func TestEditControls(t *testing.T) {
-	a := app{items: []todo{{text: "first čaj  ", state: completed}}}
+	a := app{items: []todo{{text: "first čaj  ", category: categoryDone}}}
 	a.handle('S')
 	if len(a.draft) != 0 {
 		t.Fatalf("S should start a blank draft: %q", a.draft)
@@ -83,7 +165,7 @@ func TestEditControls(t *testing.T) {
 	a.handle(ctrlF)
 	a.handle(127)
 	a.handle('\r')
-	if got := a.items[0]; got != (todo{text: "first!", state: completed}) {
+	if got := a.items[0]; got != (todo{text: "first!", category: categoryDone}) {
 		t.Fatalf("unexpected edited item: %+v", got)
 	}
 }
@@ -134,6 +216,7 @@ type textScreen struct {
 	cursorX, cursorY int
 	ghost            string
 	ghostX, ghostY   int
+	styles           map[string]tcell.Style
 }
 
 func (s *textScreen) Size() (int, int) {
@@ -147,6 +230,7 @@ func (s *textScreen) Clear() {
 	s.text.Reset()
 	s.struck = nil
 	s.ghost = ""
+	clear(s.styles)
 }
 func (s *textScreen) ShowCursor(x, y int) { s.cursorX, s.cursorY = x, y }
 func (s *textScreen) PutStr(_, _ int, text string) {
@@ -154,6 +238,9 @@ func (s *textScreen) PutStr(_, _ int, text string) {
 	s.text.WriteByte('\n')
 }
 func (s *textScreen) PutStrStyled(x, y int, text string, style tcell.Style) {
+	if s.styles != nil {
+		s.styles[text] = style
+	}
 	if style.HasDim() {
 		s.ghost, s.ghostX, s.ghostY = text, x, y
 	}
@@ -172,7 +259,7 @@ func TestTodoFiles(t *testing.T) {
 	if _, err := os.Stat(filename); !os.IsNotExist(err) {
 		t.Fatalf("load should leave the missing file alone: %v", err)
 	}
-	a := app{filename: filename, items: []todo{{text: "čaj"}, {text: strings.Repeat("a", 70000), state: completed}}}
+	a := app{filename: filename, items: []todo{{text: "čaj"}, {text: strings.Repeat("a", 70000), category: categoryDone}}}
 	if !strings.Contains(renderedText(&a), "list.todo") {
 		t.Fatal("file path missing from status bar")
 	}
@@ -184,7 +271,7 @@ func TestTodoFiles(t *testing.T) {
 		t.Fatalf("saved list did not round-trip: %v", err)
 	}
 	want := []byte("[+] replaced\n")
-	if err := saveTodos(filename, []todo{{text: "replaced", state: completed}}); err != nil {
+	if err := saveTodos(filename, []todo{{text: "replaced", category: categoryDone}}); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.ReadFile(filename); err != nil || !bytes.Equal(got, want) {
@@ -194,7 +281,7 @@ func TestTodoFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	items, err = loadTodos(filename)
-	if err != nil || !slices.Equal(items, []todo{{text: "first"}, {text: "second", state: completed}, {text: "third", state: readyForArchive}}) {
+	if err != nil || !slices.Equal(items, []todo{{text: "first"}, {text: "second", category: categoryDone}, {text: "third", category: categoryArchived}}) {
 		t.Fatalf("could not read CRLF and an unterminated final line: %v, %v", items, err)
 	}
 }
@@ -267,18 +354,24 @@ func TestArchiveTransfers(t *testing.T) {
 
 	a := openTestApp(t, first)
 	a.items = []todo{
-		{text: "open"}, {text: "first", state: readyForArchive},
-		{text: "done", state: completed}, {text: "last", state: readyForArchive},
+		{text: "open"}, {text: "first", category: categoryArchived},
+		{text: "done", category: categoryDone}, {text: "last", category: categoryArchived},
+		{text: "working", category: categoryInProgress}, {text: "repeat", category: categoryRecurring},
+		{text: "priority", category: categoryImportant},
 	}
 	if err := a.save(firstTime); err != nil {
 		t.Fatal(err)
 	}
-	checkFile(t, first, "[ ] open\n[+] done\n")
+	checkFile(t, first, "[ ] open\n[+] done\n[/] working\n[~] repeat\n[!] priority\n")
+	retained, err := loadTodos(first)
+	if err != nil || !slices.Equal(retained, a.items) {
+		t.Fatalf("retained categories did not round-trip: %v, %v", retained, err)
+	}
 	initial := "[ ] 2026-11-29 13:08:01 last\n[ ] 2026-11-29 13:08:01 first\n"
 	checkFile(t, archive, initial)
 
 	b := openTestApp(t, second)
-	b.items = []todo{{text: "repeated", state: readyForArchive}, {text: "repeated", state: readyForArchive}}
+	b.items = []todo{{text: "repeated", category: categoryArchived}, {text: "repeated", category: categoryArchived}}
 	if err := b.save(secondTime); err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +380,7 @@ func TestArchiveTransfers(t *testing.T) {
 	checkFile(t, archive, previous)
 
 	scratch := openTestApp(t)
-	scratch.items = []todo{{text: "temporary"}, {text: "temporary done", state: completed}, {text: "keep", state: readyForArchive}}
+	scratch.items = []todo{{text: "temporary"}, {text: "temporary done", category: categoryDone}, {text: "keep", category: categoryArchived}}
 	if err := scratch.save(secondTime); err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +413,7 @@ func TestArchiveRetryAfterActiveSaveFailure(t *testing.T) {
 		t.Fatalf("expected one archived item: %v, %v", saved, err)
 	}
 	a.handle('k')
-	a.handle('x')
+	typeText(&a, "ca")
 	a.handle('j')
 	a.handle('e')
 	a.handle('!')
@@ -381,7 +474,7 @@ func TestSaveWithoutMarkedItemsLeavesArchiveAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := openTestApp(t, filepath.Join(t.TempDir(), "list.todo"))
-	a.items = []todo{{text: "keep", state: completed}}
+	a.items = []todo{{text: "keep", category: categoryDone}}
 	if !a.handle('q') {
 		t.Fatal(a.saveError)
 	}
@@ -405,7 +498,7 @@ func TestArchiveViewAndConcurrentEdit(t *testing.T) {
 	before := time.Now().Truncate(time.Second)
 	a.handle('a')
 	a.handle('\r')
-	a.handle('x')
+	typeText(&a, "ca")
 	stamp, desc := archiveTimestamp(a.items[0].text)
 	if stamp.Before(before) || stamp.After(time.Now()) || desc != "a" {
 		t.Fatalf("manually added item needs the current timestamp: %q", a.items[0].text)
@@ -425,8 +518,8 @@ func TestArchiveViewAndConcurrentEdit(t *testing.T) {
 
 	a.handle('r')
 	a.handle('y')
-	a.handle('p')
-	other := app{items: []todo{{text: "other", state: readyForArchive}}}
+	typeText(&a, "cd")
+	other := app{items: []todo{{text: "other", category: categoryArchived}}}
 	now := time.Date(2026, 11, 29, 13, 8, 1, 0, time.Local)
 	if err := other.save(now); err != nil {
 		t.Fatal(err)
@@ -445,7 +538,7 @@ func TestModeAndConfirmation(t *testing.T) {
 		t.Fatal("ordinary lists should start editable")
 	}
 	a.items = []todo{{text: "first"}, {text: "second"}}
-	a.handle('p')
+	typeText(&a, "cd")
 	a.handle('r')
 	if !a.readOnly || a.pending != noConfirmation {
 		t.Fatal("enabling read-only should be immediate")
@@ -464,7 +557,7 @@ func TestModeAndConfirmation(t *testing.T) {
 	want := slices.Clone(a.items)
 	a.handle('j')
 	a.handle(keyPageDown)
-	for _, pressed := range []key{'a', 'e', 'S', 'K', 'J', 'D', 'd', 'p', 'm', 'x', ' ', '\r'} {
+	for _, pressed := range []key{'a', 'e', 'S', 'K', 'J', 'D', 'd', 'c', 'i', 'c', 'r', 'n', 'c', 'p', 'c', 'a'} {
 		a.handle(pressed)
 	}
 	if !a.readOnly || a.mode != normal || a.pending != noConfirmation || a.current != 1 || a.page != 1 || !slices.Equal(a.items, want) {
@@ -500,7 +593,7 @@ func TestModeAndConfirmation(t *testing.T) {
 func TestUnsafeExitPreservesDraftAndSkipsPersistence(t *testing.T) {
 	archive := isolatedArchive(t)
 	a := openTestApp(t, filepath.Join(t.TempDir(), "new.todo"))
-	a.items = []todo{{text: "original", state: readyForArchive}}
+	a.items = []todo{{text: "original", category: categoryArchived}}
 	a.handle('e')
 	a.handle(ctrlB)
 	interrupt := tcell.NewEventKey(tcell.KeyCtrlC, "", tcell.ModCtrl)
@@ -535,16 +628,54 @@ func TestInvalidCLICombinations(t *testing.T) {
 }
 
 func TestArchiveStrikethrough(t *testing.T) {
-	a := app{items: []todo{{text: "untouched"}, {text: "completed", state: completed}, {text: "one two three", state: readyForArchive}}, current: 2}
+	a := app{items: []todo{{text: "untouched"}, {text: "completed", category: categoryDone}, {text: "one two three", category: categoryArchived}}, current: 2}
 	screen := &textScreen{width: 12, height: 8}
 	a.render(screen)
 	if !slices.Equal(screen.struck, []string{"one two", "three"}) {
 		t.Fatalf("only archive text and all its wrapped lines should be struck: %v", screen.struck)
 	}
-	a.handle('m')
+	typeText(&a, "cn")
 	a.render(screen)
 	if len(screen.struck) != 0 {
 		t.Fatalf("reopening the item should remove strikethrough: %v", screen.struck)
+	}
+}
+
+func TestCategoryColorsOnWrappedRows(t *testing.T) {
+	a := app{items: []todo{
+		{text: "normal"}, {text: "done", category: categoryDone},
+		{text: "working", category: categoryInProgress}, {text: "repeat", category: categoryRecurring},
+		{text: "red text wrapped", category: categoryImportant},
+	}, current: 4}
+	screen := &textScreen{width: 12, height: 10, styles: make(map[string]tcell.Style)}
+	a.render(screen)
+	for text, color := range map[string]tcell.Color{
+		"normal": tcell.ColorDefault, "done": tcell.NewHexColor(0x81B29A),
+		"working": tcell.NewHexColor(0x85A9D8), "repeat": tcell.NewHexColor(0xDCC477),
+		"red text": tcell.NewHexColor(0xD98282), "wrapped": tcell.NewHexColor(0xD98282),
+	} {
+		style, ok := screen.styles[text]
+		selected := text == "red text" || text == "wrapped"
+		if !ok || style.GetForeground() != color || style.HasReverse() != selected || style.HasStrikeThrough() {
+			t.Errorf("unexpected style for %q: %+v", text, style)
+		}
+	}
+	if style := screen.styles["[!] "]; style.GetForeground() != tcell.ColorDefault || !style.HasReverse() {
+		t.Errorf("marker should retain default color and selection: %+v", style)
+	}
+}
+
+func TestArchiveLoadsAllCategories(t *testing.T) {
+	seedArchive(t, "[ ] 2026-11-29 12:00:00 normal\n[+] 2026-11-29 12:00:00 done\n[x] 2026-11-29 12:00:00 archived\n[/] 2026-11-29 12:00:00 working\n[~] 2026-11-29 12:00:00 repeat\n[!] 2026-11-29 12:00:00 priority\n")
+	a := openTestApp(t, "--archive")
+	want := []category{categoryNormal, categoryDone, categoryArchived, categoryInProgress, categoryRecurring, categoryImportant}
+	if len(a.items) != len(want) {
+		t.Fatalf("expected six archive items, got %v", a.items)
+	}
+	for i, item := range a.items {
+		if item.category != want[i] {
+			t.Errorf("archive item %q category = %v, want %v", item.text, item.category, want[i])
+		}
 	}
 }
 
@@ -624,10 +755,10 @@ func TestArchiveRecoversAndNormalizesOnSave(t *testing.T) {
 	a := openTestApp(t, "-a")
 	want := []todo{
 		{text: "2026-11-29 16:00:00 at the top"},
-		{text: "2026-11-29 16:00:00 Future", state: completed},
+		{text: "2026-11-29 16:00:00 Future", category: categoryDone},
 		{text: "2026-11-29 15:00:00 Buy coffee"},
 		{text: "2026-11-29 14:00:00 Buy bread"},
-		{text: "2026-11-29 13:00:00 Past", state: readyForArchive},
+		{text: "2026-11-29 13:00:00 Past", category: categoryArchived},
 		{text: "2026-11-29 12:10:00 [project] Čaj"},
 		{text: "2026-11-29 11:20:00 fix the clock"},
 		{text: "2026-11-28 00:00:00 midnight task"},
@@ -642,11 +773,11 @@ func TestArchiveRecoversAndNormalizesOnSave(t *testing.T) {
 	checkFile(t, filename, raw)
 	a.handle('r')
 	a.handle('y')
-	a.handle('p')
+	typeText(&a, "cd")
 	if !a.handle('q') {
 		t.Fatal(a.saveError)
 	}
-	want[0].state = completed
+	want[0].category = categoryDone
 	wantFile := ""
 	for _, item := range want {
 		wantFile += item.marker() + item.text + "\n"
@@ -699,7 +830,7 @@ func TestArchiveSortingUsesTimestampsOnBothSavePaths(t *testing.T) {
 	checkFile(t, filename, sorted)
 
 	b := openTestApp(t, "-n")
-	b.items = []todo{{text: "transferred", state: readyForArchive}}
+	b.items = []todo{{text: "transferred", category: categoryArchived}}
 	middle := time.Date(2026, 11, 28, 10, 0, 0, 0, time.Local)
 	if err := b.save(middle); err != nil {
 		t.Fatal(err)
@@ -910,7 +1041,7 @@ func TestCompletionInArchiveEditor(t *testing.T) {
 	a.handle(keyEnd)
 	a.handle('\t')
 	a.handle('\r')
-	if a.items[0].text != "2026-11-29 14:14:00 Buy groceries" || a.items[0].state != readyForArchive {
+	if a.items[0].text != "2026-11-29 14:14:00 Buy groceries" || a.items[0].category != categoryArchived {
 		t.Fatalf("Tab changed timestamp or state: %+v", a.items[0])
 	}
 	a.handle('S')
