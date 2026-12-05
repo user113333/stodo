@@ -22,7 +22,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 )
 
-const version = "1.4.1"
+const version = "1.4.2"
 const usage = "Usage: stodo [options] [file]"
 
 const helpText = usage + `
@@ -30,6 +30,7 @@ const helpText = usage + `
 Options:
   -h, --help           Show available options
   -a, --archive        Open the global archive
+  -t, --temporary      Start an empty list without reading or saving files
   -r, --read-only      Open in read-only mode
   -n, --no-completion  Disable text completion
       --version        Show the installed version
@@ -478,6 +479,9 @@ func sameTodoPath(first, second string) bool {
 }
 
 func (a *app) save(now time.Time) error {
+	if a.filename == "" {
+		return nil
+	}
 	if a.archiveView {
 		if slices.Equal(a.items, a.originalArchive.items) {
 			return nil
@@ -510,7 +514,7 @@ func (a *app) save(now time.Time) error {
 			return fmt.Errorf("find archive: %w", err)
 		}
 		err = updateArchive(filename, func(current archiveFile) ([]todo, error) {
-			if a.filename != "" && sameTodoPath(a.filename, filename) {
+			if sameTodoPath(a.filename, filename) {
 				return nil, errors.New("active file is the archive; open it with stodo --archive")
 			}
 			return append(batch, current.items...), nil
@@ -530,13 +534,11 @@ func (a *app) save(now time.Time) error {
 		a.items = slices.DeleteFunc(a.items, func(item todo) bool { return item.category == categoryArchived })
 		a.current = max(0, min(next, len(a.items)-1))
 	}
-	if a.filename != "" {
-		if err := saveTodos(a.filename, a.items); err != nil {
-			if len(batch) > 0 {
-				return fmt.Errorf("archive saved, but active file failed: %w", err)
-			}
-			return fmt.Errorf("active file: %w", err)
+	if err := saveTodos(a.filename, a.items); err != nil {
+		if len(batch) > 0 {
+			return fmt.Errorf("archive saved, but active file failed: %w", err)
 		}
+		return fmt.Errorf("active file: %w", err)
 	}
 	return nil
 }
@@ -546,6 +548,7 @@ type options struct {
 	help         bool
 	version      bool
 	archive      bool
+	temporary    bool
 	readOnly     bool
 	noCompletion bool
 }
@@ -564,6 +567,8 @@ func parseOptions(args []string) (options, error) {
 				opts.version = true
 			case "-a", "--archive":
 				opts.archive = true
+			case "-t", "--temporary":
+				opts.temporary = true
 			case "-r", "--read-only":
 				opts.readOnly = true
 			case "-n", "--no-completion":
@@ -579,27 +584,36 @@ func parseOptions(args []string) (options, error) {
 		opts.filename = arg
 	}
 	if opts.help || opts.version {
-		if (opts.help && opts.version) || opts.archive || opts.readOnly || opts.noCompletion || opts.filename != "" {
+		if (opts.help && opts.version) || opts.archive || opts.temporary || opts.readOnly || opts.noCompletion || opts.filename != "" {
 			return options{}, fmt.Errorf("request --help or --version on its own\n%s", usage)
 		}
 	}
 	if opts.archive && opts.filename != "" {
 		return options{}, fmt.Errorf("cannot combine archive selection with a filename\n%s", usage)
 	}
+	if opts.temporary && (opts.archive || opts.filename != "") {
+		return options{}, fmt.Errorf("cannot combine a temporary list with the archive or a filename\n%s", usage)
+	}
 	return opts, nil
 }
 
 func openApp(opts options) (app, error) {
 	ui := app{filename: opts.filename, readOnly: opts.readOnly}
-	var filename string
-	if opts.archive || !opts.noCompletion || opts.filename != "" {
-		var err error
-		filename, err = archivePath()
-		if err != nil && (opts.archive || !opts.noCompletion) {
-			return app{}, fmt.Errorf("find archive: %w", err)
-		}
+	if opts.temporary {
+		return ui, nil
 	}
-	if opts.archive || (filename != "" && opts.filename != "" && sameTodoPath(opts.filename, filename)) {
+	if ui.filename == "" && !opts.archive {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return app{}, fmt.Errorf("find default list: %w", err)
+		}
+		ui.filename = filepath.Join(home, ".todo")
+	}
+	filename, err := archivePath()
+	if err != nil && (opts.archive || !opts.noCompletion) {
+		return app{}, fmt.Errorf("find archive: %w", err)
+	}
+	if opts.archive || (filename != "" && sameTodoPath(ui.filename, filename)) {
 		ui.filename, ui.archiveView, ui.readOnly = filename, true, true
 	}
 	if ui.archiveView || !opts.noCompletion {
@@ -622,7 +636,7 @@ func openApp(opts options) (app, error) {
 			}
 		}
 	}
-	if !ui.archiveView && ui.filename != "" {
+	if !ui.archiveView {
 		items, err := loadTodos(ui.filename)
 		if err != nil {
 			return app{}, fmt.Errorf("open %q: %w", ui.filename, err)

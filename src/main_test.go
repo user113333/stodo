@@ -315,6 +315,8 @@ func TestSaveFailureKeepsListOpen(t *testing.T) {
 func isolatedArchive(t *testing.T) string {
 	t.Helper()
 	config := t.TempDir()
+	t.Setenv("HOME", config)
+	t.Setenv("USERPROFILE", config)
 	t.Setenv("XDG_CONFIG_HOME", config)
 	t.Setenv("APPDATA", config)
 	filename, err := archivePath()
@@ -378,13 +380,6 @@ func TestArchiveTransfers(t *testing.T) {
 	checkFile(t, second, "")
 	previous := strings.Repeat("[ ] 2026-11-29 13:08:02 repeated\n", 2) + initial
 	checkFile(t, archive, previous)
-
-	scratch := openTestApp(t)
-	scratch.items = []todo{{text: "temporary"}, {text: "temporary done", category: categoryDone}, {text: "keep", category: categoryArchived}}
-	if err := scratch.save(secondTime); err != nil {
-		t.Fatal(err)
-	}
-	checkFile(t, archive, "[ ] 2026-11-29 13:08:02 keep\n"+previous)
 }
 
 func TestArchiveRetryAfterActiveSaveFailure(t *testing.T) {
@@ -519,7 +514,7 @@ func TestArchiveViewAndConcurrentEdit(t *testing.T) {
 	a.handle('r')
 	a.handle('y')
 	typeText(&a, "cd")
-	other := app{items: []todo{{text: "other", category: categoryArchived}}}
+	other := app{filename: filepath.Join(t.TempDir(), "other.todo"), items: []todo{{text: "other", category: categoryArchived}}}
 	now := time.Date(2026, 11, 29, 13, 8, 1, 0, time.Local)
 	if err := other.save(now); err != nil {
 		t.Fatal(err)
@@ -613,17 +608,66 @@ func TestUnsafeExitPreservesDraftAndSkipsPersistence(t *testing.T) {
 			t.Fatalf("unsafe exit wrote %q: %v", filename, err)
 		}
 	}
-	b := openTestApp(t)
+	b := openTestApp(t, "--temporary")
 	if b.handleEvent(interrupt) || b.pending != confirmExit {
 		t.Fatal("even an unchanged temporary list should ask")
 	}
 }
 
 func TestInvalidCLICombinations(t *testing.T) {
-	for _, args := range [][]string{{"--archive", "list.todo"}, {"list.todo", "--archive"}, {"--help", "--archive"}, {"--unknown"}, {"-z"}, {"one.todo", "two.todo"}} {
+	for _, args := range [][]string{{"--archive", "list.todo"}, {"list.todo", "--archive"}, {"--help", "--archive"}, {"--unknown"}, {"-z"}, {"one.todo", "two.todo"}, {"-t", "list.todo"}, {"--archive", "--temporary"}, {"--version", "-t"}} {
 		if _, err := parseOptions(args); err == nil || !strings.Contains(err.Error(), usage) {
 			t.Fatalf("expected usage error for %v, got %v", args, err)
 		}
+	}
+}
+
+func TestDefaultList(t *testing.T) {
+	archive := isolatedArchive(t)
+	filename := filepath.Join(filepath.Dir(filepath.Dir(archive)), ".todo")
+	a := openTestApp(t)
+	if a.filename != filename || len(a.items) != 0 {
+		t.Fatalf("expected an empty default list at %q, got %+v", filename, a)
+	}
+	if _, err := os.Stat(filename); !os.IsNotExist(err) {
+		t.Fatalf("opening a missing default list should leave it absent: %v", err)
+	}
+	typeText(&a, "aKeep this\r")
+	if !a.handle('q') {
+		t.Fatal(a.saveError)
+	}
+	checkFile(t, filename, "[ ] Keep this\n")
+	if reopened := openTestApp(t, "-r"); !reopened.readOnly || !slices.Equal(reopened.items, a.items) {
+		t.Fatalf("default list did not reopen with the saved item: %+v", reopened)
+	}
+}
+
+func TestTemporaryListsDoNotUseFiles(t *testing.T) {
+	const archived = "[ ] 2026-11-29 13:08:01 Existing archive item\n"
+	archive := seedArchive(t, archived)
+	filename := filepath.Join(filepath.Dir(filepath.Dir(archive)), ".todo")
+	const savedList = "[+] Existing default item\n"
+	if err := os.WriteFile(filename, []byte(savedList), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"-t", "--temporary"} {
+		a := openTestApp(t, flag)
+		if a.filename != "" || len(a.items) != 0 || len(a.completions) != 0 {
+			t.Fatalf("%s should open a temporary list without using the default list or archive: %+v", flag, a)
+		}
+		typeText(&a, "aDiscard this\rca")
+		if a.items[0].category != categoryArchived || !a.handle('q') {
+			t.Fatalf("quitting %s should discard marked items: %+v", flag, a)
+		}
+		checkFile(t, filename, savedList)
+		checkFile(t, archive, archived)
+	}
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("APPDATA", "")
+	if a := openTestApp(t, "-t", "-r"); !a.readOnly || !a.handle('q') {
+		t.Fatal("temporary read-only mode should work without home or config settings")
 	}
 }
 
