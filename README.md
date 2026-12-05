@@ -1,4 +1,4 @@
-# STODO 1.4.0
+# STODO 1.4.1
 
 STODO is a keyboard-driven todo list for Linux and Windows terminals.
 
@@ -10,14 +10,15 @@ STODO is a keyboard-driven todo list for Linux and Windows terminals.
 
 ## Build and install
 
-With Go 1.24 or later, run from the project directory.
+With Go 1.24 or later, run from the project directory. On Linux, GNU Make builds and installs STODO, its launcher, and its icon.
 
 ```sh
-go build .
-go install .
+make install
 ```
 
-Add Go's bin directory to your PATH to run the installed command.
+Open **STODO** from your application menu. It runs in a dedicated terminal session that ends when you quit with `q`. For command-line use, add `~/.local/bin` to your `PATH`.
+
+To build directly, run `go build -o stodo ./src` on Linux or `go build -o stodo.exe ./src` on Windows.
 
 ```sh
 stodo --help
@@ -25,6 +26,7 @@ stodo --help
 
 ## Versions
 
+- **1.4.1** — Move Go source to `src` and add `make install` with a Linux desktop launcher and icon.
 - **1.4.0** — Add colored categories and `c` shortcuts. Promoting an item to Recurring moves it into the leading recurring group.
 - **1.3.1** — Insert new items below the selection and report the installed version with `--version`.
 - **1.3** — Add archive-based completion, CLI flags, and archive recovery and sorting. Confirm before unlocking read-only mode.

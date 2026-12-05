@@ -22,7 +22,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 )
 
-const version = "1.4.0"
+const version = "1.4.1"
 const usage = "Usage: stodo [options] [file]"
 
 const helpText = usage + `

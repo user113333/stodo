@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=STODO
+Comment=Manage a todo list in the terminal
+Exec=stodo
+Icon=stodo
+Terminal=true
+Categories=Utility;

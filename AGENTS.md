@@ -2,17 +2,22 @@
 
 ## Scope
 
-- Build a keyboard-driven terminal todo list in Go. Keep application logic in `main.go`.
+- Build a keyboard-driven terminal todo list in Go. Keep application logic in `src/main.go` and tests in `src/main_test.go`.
 - Support Linux and Windows.
 - Prefer the Go standard library. If avoiding a third-party dependency would require substantial boilerplate, explain the tradeoff and ask the user before adding it.
 - Use `github.com/gdamore/tcell/v3` for terminal setup, restoration, keyboard events, resizing, and drawing.
-- Keep `README.md` small and user-facing. Include a brief description and usage, `go build .`, `go install .`, `stodo --help`, and a Versions subsection. Use short bullets and keep detailed reference material in `AGENTS.md`.
+- Keep `README.md` small and user-facing. Include a brief description and usage, Linux `make install`, direct Go build commands for `./src`, `stodo --help`, and a Versions subsection. Use short bullets and keep detailed reference material in `AGENTS.md`.
 - Keep CLI help to usage and option descriptions. Help and `--version` must work before accessing the archive or starting the terminal UI.
 
 ## Releases
 
 - Use `MAJOR.MINOR.PATCH` for new releases. Increment the major version for breaking changes, the minor version for backward-compatible features, and the patch version for fixes. Earlier two-part tags imply a patch version of zero.
-- For each release, update the `version` constant in `main.go` and the README title, and add one short bullet describing what changed to the top of the README Versions subsection. Keep existing version notes and published tags. Use `Release STODO MAJOR.MINOR.PATCH` for the release commit and an annotated `vMAJOR.MINOR.PATCH` tag on that commit.
+- For each release, update the `version` constant in `src/main.go` and the README title, and add one short bullet describing what changed to the top of the README Versions subsection. Keep existing version notes and published tags. Use `Release STODO MAJOR.MINOR.PATCH` for the release commit and an annotated `vMAJOR.MINOR.PATCH` tag on that commit.
+
+## Installation
+
+- `make install` builds `./src` as `stodo` and installs to `~/.local` by default. Allow an alternative `PREFIX`, `BINDIR`, `DATADIR`, or packaging `DESTDIR`. Use `XDG_DATA_HOME` for desktop data when set for a per-user install.
+- Install `stodo.desktop` to `applications` and `assets/stodo.svg` to `icons/hicolor/scalable/apps` in the data directory. Use `Terminal=true` and run the installed STODO executable directly so the launcher uses the desktop's terminal and the session ends on exit. Keep `DESTDIR` out of the generated launcher path.
 
 ## Files and archive
 
@@ -53,5 +58,5 @@ Keep category markers, styles, names, and shortcuts in one definition table.
 
 ## Verify before shipping
 
-- Run `gofmt`, `go test ./...`, `go vet ./...`, and `go build ./...`. Isolate archive tests from the user's configuration directory.
+- Run `gofmt`, `go test ./...`, and `go vet ./...`. Build `./src` with an explicit output name, such as `go build -o stodo ./src` on Linux or `go build -o stodo.exe ./src` on Windows. Isolate archive tests from the user's configuration directory.
 - Verify Linux and Windows builds and exercise terminal behavior where a native runtime is available. Check the controls, wrapping, save and retry behavior, and terminal restoration on exit.
